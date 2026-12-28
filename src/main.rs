@@ -1,3 +1,4 @@
+mod cli;
 mod config;
 mod db;
 mod embed;
@@ -15,7 +16,7 @@ use clap::Parser;
 use rmcp::{ServiceExt, transport::stdio};
 use tracing_subscriber::EnvFilter;
 
-use crate::config::{AppConfig, CliArgs};
+use crate::config::{AppConfig, CliArgs, CliCommand};
 use crate::db::KnowledgeDb;
 use crate::embed::{Embedder, HttpEmbedder};
 use crate::mcp::MnemosServer;
@@ -33,7 +34,24 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = CliArgs::parse();
+    let command = cli.command.unwrap_or(CliCommand::Serve);
     let config = AppConfig::from_cli(cli)?;
+
+    if command != CliCommand::Serve {
+        let db = KnowledgeDb::open(&config.db_path)?;
+        let embedder: Option<Arc<dyn Embedder>> = config
+            .embed
+            .clone()
+            .map(|c| Arc::new(HttpEmbedder::new(c)) as Arc<dyn Embedder>);
+        let cfg = config.clone();
+        return tokio::task::spawn_blocking(move || match command {
+            CliCommand::Doctor => crate::cli::run_doctor(&cfg, &db),
+            CliCommand::Stats => crate::cli::run_stats(&cfg, &db),
+            CliCommand::Reindex => crate::cli::run_reindex(&cfg, &db, embedder.as_deref()),
+            CliCommand::Serve => Ok(()),
+        })
+        .await?;
+    }
 
     tracing::info!(
         vault = %config.vault_dir.display(),

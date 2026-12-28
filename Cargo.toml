@@ -1,6 +1,6 @@
 [package]
 name = "mnemos"
-version = "0.4.0"
+version = "1.0.0"
 edition = "2024"
 description = "Mnemos — Lightweight, high-performance MCP server turning a local Obsidian vault into a token-efficient Knowledge Base"
 license = "MIT"

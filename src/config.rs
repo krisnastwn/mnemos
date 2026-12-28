@@ -2,10 +2,23 @@ use std::env;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 
 /// Directories inside an Obsidian vault that should always be skipped and protected from writes.
 pub const IGNORED_DIRS: &[&str] = &[".obsidian", ".git", ".trash", "node_modules"];
+
+/// Optional subcommands. Without one, `mnemos --vault <PATH>` runs the MCP stdio server (`serve`).
+#[derive(Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliCommand {
+    /// Run the MCP stdio server (default).
+    Serve,
+    /// Diagnose vault, SQLite/FTS5/sqlite-vec, index counts and the embedding endpoint.
+    Doctor,
+    /// Print vault health statistics to stdout.
+    Stats,
+    /// Force a full clean re-parse and vector rebuild of the vault.
+    Reindex,
+}
 
 /// Command-line arguments for `mnemos`.
 #[derive(Parser, Debug, Clone)]
@@ -15,25 +28,28 @@ pub const IGNORED_DIRS: &[&str] = &[".obsidian", ".git", ".trash", "node_modules
     about = "Mnemos: Lightweight, token-efficient MCP Knowledge Base server for local Obsidian vaults"
 )]
 pub struct CliArgs {
+    #[command(subcommand)]
+    pub command: Option<CliCommand>,
+
     /// Path to the root of the local Obsidian vault.
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", global = true)]
     pub vault: PathBuf,
 
     /// Path to the SQLite index database (defaults to `<vault>/.mnemos.db`).
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", global = true)]
     pub db: Option<PathBuf>,
 
     /// Optional OpenAI-compatible or Ollama embedding endpoint URL (or set `MNEMOS_EMBED_URL`).
     /// Examples: `http://localhost:11434/v1/embeddings`, `https://api.openai.com/v1/embeddings`.
-    #[arg(long, value_name = "URL")]
+    #[arg(long, value_name = "URL", global = true)]
     pub embed_url: Option<String>,
 
     /// Embedding model name (or set `MNEMOS_EMBED_MODEL`, defaults to `nomic-embed-text` when URL is set).
-    #[arg(long, value_name = "MODEL")]
+    #[arg(long, value_name = "MODEL", global = true)]
     pub embed_model: Option<String>,
 
     /// Optional Bearer API key for the embedding endpoint (or set `MNEMOS_EMBED_API_KEY` / `OPENAI_API_KEY`).
-    #[arg(long, value_name = "KEY")]
+    #[arg(long, value_name = "KEY", global = true)]
     pub embed_api_key: Option<String>,
 }
 

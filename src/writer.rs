@@ -56,6 +56,89 @@ pub struct MoveNoteResult {
     pub updated_files: Vec<String>,
 }
 
+/// Result returned by `toggle_task`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToggleTaskResult {
+    pub path: String,
+    pub line: usize,
+    pub completed: bool,
+    pub text: String,
+}
+
+/// Phase 5 Feature #1: flip a Markdown checkbox (`[ ]` <-> `[x]`) by 1-based `line` or by `task_text` substring,
+/// then re-index immediately. `completed: None` toggles; `Some(b)` sets explicitly.
+pub fn toggle_task(
+    config: &AppConfig,
+    db: &KnowledgeDb,
+    embedder: Option<&Arc<dyn Embedder>>,
+    path: &str,
+    line: Option<usize>,
+    task_text: Option<&str>,
+    completed: Option<bool>,
+) -> Result<ToggleTaskResult> {
+    let (rel_path, abs_path) = resolve_existing_note(config, db, path)?;
+    let raw = fs::read_to_string(&abs_path)
+        .with_context(|| format!("Failed to read note '{rel_path}'"))?;
+    let norm = raw.replace("\r\n", "\n");
+    let mut lines: Vec<String> = norm.lines().map(str::to_string).collect();
+
+    let mut active_fence: Option<(char, usize)> = None;
+    let mut candidates: Vec<usize> = Vec::new();
+    for (idx, l) in lines.iter().enumerate() {
+        if is_code_fence_toggle(l, &mut active_fence) || active_fence.is_some() {
+            continue;
+        }
+        if crate::parser::match_task_line(l).is_some() {
+            candidates.push(idx);
+        }
+    }
+
+    let target_idx = match (line, task_text.map(str::trim).filter(|s| !s.is_empty())) {
+        (Some(n), _) => {
+            let idx = n.checked_sub(1).unwrap_or(usize::MAX);
+            if !candidates.contains(&idx) {
+                bail!("Line {n} of '{rel_path}' is not a Markdown task checkbox");
+            }
+            idx
+        }
+        (None, Some(needle)) => {
+            let needle_l = needle.to_lowercase();
+            let matches: Vec<usize> = candidates
+                .iter()
+                .copied()
+                .filter(|&i| lines[i].to_lowercase().contains(&needle_l))
+                .collect();
+            match matches.len() {
+                0 => bail!("No task containing '{needle}' found in '{rel_path}'"),
+                1 => matches[0],
+                n => bail!(
+                    "{n} tasks match '{needle}' in '{rel_path}'; pass an explicit `line` to disambiguate"
+                ),
+            }
+        }
+        (None, None) => bail!("Provide either `line` or `task_text` to select a task"),
+    };
+
+    let (prefix, was_done, sep, text) = crate::parser::match_task_line(&lines[target_idx])
+        .ok_or_else(|| anyhow::anyhow!("Selected line is not a task"))?;
+    let new_done = completed.unwrap_or(!was_done);
+    let mark = if new_done { 'x' } else { ' ' };
+    lines[target_idx] = format!("{prefix}{mark}{sep}{text}");
+
+    let mut updated = lines.join("\n");
+    if norm.ends_with('\n') {
+        updated.push('\n');
+    }
+    persist_and_index(db, embedder, &rel_path, &abs_path, &updated)?;
+
+    Ok(ToggleTaskResult {
+        path: rel_path,
+        line: target_idx + 1,
+        completed: new_done,
+        text,
+    })
+}
+
 /// Resolve an existing note path in the vault (via DB resolution first, then safe direct path check).
 fn resolve_existing_note(
     config: &AppConfig,
@@ -1295,6 +1378,19 @@ Inline code ignored: `[[Draft Spec]]`
             .read_note("Daily/2026-12-28.md", Some("Agent Memory"))?
             .expect("Agent Memory section created");
         assert!(daily_sec.content.contains("Decided to use RRF k=60"));
+
+        // Phase 5: toggle_task by text and by line
+        create_note(&cfg, &db, Some(&embedder), "Tasks.md", "# T\n\n- [ ] Write docs\n- [ ] Ship it\n", None, false)?;
+        let t = toggle_task(&cfg, &db, Some(&embedder), "Tasks", None, Some("write docs"), None)?;
+        assert!(t.completed);
+        assert_eq!(t.line, 3);
+        let t2 = toggle_task(&cfg, &db, Some(&embedder), "Tasks", Some(4), None, Some(true))?;
+        assert!(t2.completed);
+        assert!(toggle_task(&cfg, &db, Some(&embedder), "Tasks", Some(1), None, None).is_err());
+        let raw = std::fs::read_to_string(cfg.vault_dir.join("Tasks.md"))?;
+        assert!(raw.contains("- [x] Write docs") && raw.contains("- [x] Ship it"));
+        let open = db.query_tasks(&crate::db::TaskQuery { note_path: Some("Tasks".into()), ..Default::default() })?;
+        assert!(open.is_empty());
 
         Ok(())
     }

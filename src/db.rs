@@ -16,8 +16,11 @@ use crate::config::{
 };
 use crate::embed::{Embedder, NoteChunk, chunk_parsed_note, f32_to_vec_bytes};
 use crate::parser::{
-    Heading, ParsedNote, compute_content_hash, extract_section, parse_note,
+    Heading, ParsedNote, compute_content_hash, extract_section, is_code_fence_toggle, parse_embed_inner,
+    parse_note,
 };
+
+const CURRENT_SCHEMA_VERSION: &str = "2";
 
 static REGISTER_SQLITE_VEC: Once = Once::new();
 
@@ -230,6 +233,47 @@ pub struct TagCount {
     pub count: usize,
 }
 
+/// Structured Markdown task item returned by `query_tasks`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskItem {
+    pub path: String,
+    pub note_title: String,
+    pub line: usize,
+    pub completed: bool,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heading: Option<String>,
+    pub tags: Vec<String>,
+}
+
+/// Filter specification for `query_tasks`.
+#[derive(Debug, Clone, Default)]
+pub struct TaskQuery {
+    pub status: Option<String>,
+    pub folder: Option<String>,
+    pub tag: Option<String>,
+    pub note_path: Option<String>,
+    pub query: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// Diagnostic snapshot returned by `mnemos doctor` and `mnemos stats`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbHealthInfo {
+    pub sqlite_version: String,
+    pub sqlite_vec_version: String,
+    pub journal_mode: String,
+    pub schema_version: String,
+    pub total_notes: usize,
+    pub total_aliases: usize,
+    pub total_tasks: usize,
+    pub open_tasks: usize,
+    pub completed_tasks: usize,
+    pub embedded_chunks: usize,
+    pub embed_model: Option<String>,
+    pub embed_dim: Option<usize>,
+}
+
 /// Thread-safe SQLite Knowledge Base wrapper (FTS5 + Graph + `sqlite-vec`).
 #[derive(Clone)]
 pub struct KnowledgeDb {
@@ -330,9 +374,45 @@ impl KnowledgeDb {
             );
 
             CREATE INDEX IF NOT EXISTS idx_note_chunks_path ON note_chunks(note_path);
+
+            CREATE TABLE IF NOT EXISTS note_aliases (
+                note_path TEXT NOT NULL,
+                alias TEXT NOT NULL,
+                PRIMARY KEY (note_path, alias)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_note_aliases_lower ON note_aliases(LOWER(alias));
+
+            CREATE TABLE IF NOT EXISTS tasks (
+                note_path TEXT NOT NULL,
+                line INTEGER NOT NULL,
+                completed INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                tags_text TEXT NOT NULL DEFAULT '',
+                heading TEXT,
+                PRIMARY KEY (note_path, line)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_tasks_completed ON tasks(completed);
+            CREATE INDEX IF NOT EXISTS idx_tasks_note_path ON tasks(note_path);
             "#,
         )
-        .context("Failed to initialize SQLite schema, FTS5, and chunk metadata tables")?;
+        .context("Failed to initialize SQLite schema, FTS5, tasks, aliases, and chunk tables")?;
+
+        // Seamless schema v2 migration: if upgrading an existing v0.x database, invalidate cached
+        // `notes.content_hash` (while keeping `note_chunks` vectors intact!) so `sync_vault` populates
+        // `tasks` (with exact file line numbers) and `note_aliases` automatically.
+        let prev_schema = Self::get_meta_conn(&conn, "schema_version")?;
+        if prev_schema.as_deref() != Some(CURRENT_SCHEMA_VERSION) {
+            conn.execute(
+                "UPDATE notes SET content_hash = 'schema_v2_pending' WHERE content_hash != 'schema_v2_pending'",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO kb_meta(key, value) VALUES('schema_version', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![CURRENT_SCHEMA_VERSION],
+            )?;
+        }
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -588,6 +668,7 @@ impl KnowledgeDb {
             }
 
             let tags = Self::fetch_tags_for_note(&conn, rel_path)?;
+            let aliases = Self::fetch_aliases_for_note(&conn, rel_path)?;
             let frontmatter: Value = serde_json::from_str(&fm_json).unwrap_or_default();
             let headings: Vec<Heading> = serde_json::from_str(&headings_json).unwrap_or_default();
 
@@ -595,11 +676,12 @@ impl KnowledgeDb {
                 title,
                 frontmatter,
                 frontmatter_json: fm_json,
-                aliases: Vec::new(),
+                aliases,
                 headings,
                 headings_json,
                 links: Vec::new(),
                 tags,
+                tasks: Vec::new(),
                 content,
                 content_hash,
             }
@@ -760,8 +842,18 @@ impl KnowledgeDb {
             tx.execute("DELETE FROM notes_fts WHERE rowid = ?1", params![rowid])?;
         }
 
-        // Invalidate stale vector chunks for this note so outdated sections never appear before re-embedding
-        Self::delete_note_chunks_tx(tx, rel_path)?;
+        // Invalidate stale vector chunks for this note only if `note_chunks` does not already hold
+        // up-to-date vectors for `parsed.content_hash` (preserves embeddings across schema upgrades).
+        let chunks_current: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM note_chunks WHERE note_path = ?1 AND content_hash = ?2 LIMIT 1",
+                params![rel_path, parsed.content_hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if chunks_current.is_none() {
+            Self::delete_note_chunks_tx(tx, rel_path)?;
+        }
 
         tx.execute(
             r#"
@@ -792,10 +884,15 @@ impl KnowledgeDb {
             |row| row.get(0),
         )?;
 
+        let fts_title = if parsed.aliases.is_empty() {
+            parsed.title.clone()
+        } else {
+            format!("{} {}", parsed.title, parsed.aliases.join(" "))
+        };
         let tags_text = parsed.tags.join(" ");
         tx.execute(
             "INSERT INTO notes_fts (rowid, path, title, tags_text, content) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![rowid, rel_path, parsed.title, tags_text, parsed.content],
+            params![rowid, rel_path, fts_title, tags_text, parsed.content],
         )?;
 
         tx.execute("DELETE FROM links WHERE source_path = ?1", params![rel_path])?;
@@ -814,6 +911,37 @@ impl KnowledgeDb {
                 tx.prepare_cached("INSERT INTO tags (note_path, tag) VALUES (?1, ?2)")?;
             for tag in &parsed.tags {
                 tag_stmt.execute(params![rel_path, tag])?;
+            }
+        }
+
+        tx.execute(
+            "DELETE FROM note_aliases WHERE note_path = ?1",
+            params![rel_path],
+        )?;
+        if !parsed.aliases.is_empty() {
+            let mut alias_stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO note_aliases (note_path, alias) VALUES (?1, ?2)",
+            )?;
+            for alias in &parsed.aliases {
+                alias_stmt.execute(params![rel_path, alias])?;
+            }
+        }
+
+        tx.execute("DELETE FROM tasks WHERE note_path = ?1", params![rel_path])?;
+        if !parsed.tasks.is_empty() {
+            let mut task_stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO tasks (note_path, line, completed, text, tags_text, heading) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for task in &parsed.tasks {
+                let task_tags_str = task.tags.join(" ");
+                task_stmt.execute(params![
+                    rel_path,
+                    task.line as i64,
+                    i64::from(task.completed),
+                    task.text,
+                    task_tags_str,
+                    task.heading,
+                ])?;
             }
         }
 
@@ -837,11 +965,16 @@ impl KnowledgeDb {
         tx.execute("DELETE FROM notes_fts WHERE rowid = ?1", params![rowid])?;
         tx.execute("DELETE FROM links WHERE source_path = ?1", params![rel_path])?;
         tx.execute("DELETE FROM tags WHERE note_path = ?1", params![rel_path])?;
+        tx.execute(
+            "DELETE FROM note_aliases WHERE note_path = ?1",
+            params![rel_path],
+        )?;
+        tx.execute("DELETE FROM tasks WHERE note_path = ?1", params![rel_path])?;
         tx.execute("DELETE FROM notes WHERE path = ?1", params![rel_path])?;
         Ok(true)
     }
 
-    /// Resolve a user-supplied note path (exact path, missing `.md`, case-insensitive, or unique stem).
+    /// Resolve a user-supplied note path (exact path, missing `.md`, case-insensitive, unique stem, or frontmatter `aliases`).
     pub(crate) fn resolve_note_path_conn(conn: &Connection, input: &str) -> Result<Option<String>> {
         let norm = normalize_rel_path_input(input);
         if norm.is_empty() {
@@ -860,7 +993,7 @@ impl KnowledgeDb {
         }
 
         let with_md = if norm.len() > 3 && norm[norm.len() - 3..].eq_ignore_ascii_case(".md") {
-            norm
+            norm.clone()
         } else {
             format!("{norm}.md")
         };
@@ -881,10 +1014,29 @@ impl KnowledgeDb {
             "SELECT path FROM notes WHERE LOWER(path) LIKE ?1 ORDER BY LENGTH(path) ASC LIMIT 1",
         )?;
         let pattern = format!("%{suffix}");
-        let matched = stmt
+        if let Some(matched) = stmt
             .query_row(params![pattern], |r| r.get::<_, String>(0))
-            .optional()?;
-        Ok(matched)
+            .optional()?
+        {
+            return Ok(Some(matched));
+        }
+
+        // Frontmatter `aliases` resolution (Obsidian standard)
+        let alias_candidate = strip_md_suffix(&norm).trim();
+        if !alias_candidate.is_empty() {
+            let alias_match = conn
+                .query_row(
+                    "SELECT note_path FROM note_aliases WHERE LOWER(alias) = LOWER(?1) ORDER BY LENGTH(note_path) ASC LIMIT 1",
+                    params![alias_candidate],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+            if alias_match.is_some() {
+                return Ok(alias_match);
+            }
+        }
+
+        Ok(None)
     }
 
     /// Unfiltered convenience wrapper for FTS5 lexical search (`bm25`).
@@ -1268,6 +1420,16 @@ impl KnowledgeDb {
 
     /// Phase 1 Tool: `read_note(path, heading)`
     pub fn read_note(&self, path: &str, heading: Option<&str>) -> Result<Option<NoteContent>> {
+        self.read_note_with_options(path, heading, false)
+    }
+
+    /// Read a note (or heading section) with optional recursive Obsidian transclusion (`![[Note#Heading]]`) expansion.
+    pub fn read_note_with_options(
+        &self,
+        path: &str,
+        heading: Option<&str>,
+        expand_embeds: bool,
+    ) -> Result<Option<NoteContent>> {
         let conn = self.lock_conn()?;
         let Some(resolved_path) = Self::resolve_note_path_conn(&conn, path)? else {
             return Ok(None);
@@ -1285,7 +1447,7 @@ impl KnowledgeDb {
             return Ok(None);
         };
 
-        match heading.map(str::trim).filter(|h| !h.is_empty()) {
+        let (selected_heading, base_content) = match heading.map(str::trim).filter(|h| !h.is_empty()) {
             Some(target_heading) => {
                 let section = extract_section(&full_content, target_heading).ok_or_else(|| {
                     anyhow!(
@@ -1294,20 +1456,201 @@ impl KnowledgeDb {
                         resolved_path
                     )
                 })?;
-                Ok(Some(NoteContent {
-                    path: resolved_path,
-                    title,
-                    heading: Some(target_heading.to_string()),
-                    content: section,
-                }))
+                (Some(target_heading.to_string()), section)
             }
-            None => Ok(Some(NoteContent {
-                path: resolved_path,
-                title,
-                heading: None,
-                content: full_content,
-            })),
+            None => (None, full_content.clone()),
+        };
+
+        let final_content = if expand_embeds {
+            let mut visited = HashSet::new();
+            visited.insert((
+                resolved_path.clone(),
+                selected_heading.as_ref().map(|h| h.to_lowercase()),
+            ));
+            Self::expand_transclusions_conn(
+                &conn,
+                &resolved_path,
+                &full_content,
+                &base_content,
+                &mut visited,
+                0,
+            )?
+        } else {
+            base_content
+        };
+
+        Ok(Some(NoteContent {
+            path: resolved_path,
+            title,
+            heading: selected_heading,
+            content: final_content,
+        }))
+    }
+
+    fn expand_transclusions_conn(
+        conn: &Connection,
+        current_path: &str,
+        current_full_content: &str,
+        content: &str,
+        visited: &mut HashSet<(String, Option<String>)>,
+        depth: usize,
+    ) -> Result<String> {
+        const MAX_EMBED_DEPTH: usize = 3;
+        if depth >= MAX_EMBED_DEPTH || !content.contains("![[") {
+            return Ok(content.to_string());
         }
+
+        let mut out_lines = Vec::new();
+        let mut active_fence: Option<(char, usize)> = None;
+
+        for line in content.lines() {
+            if is_code_fence_toggle(line, &mut active_fence) || active_fence.is_some() {
+                out_lines.push(line.to_string());
+                continue;
+            }
+            if !line.contains("![[") {
+                out_lines.push(line.to_string());
+                continue;
+            }
+
+            out_lines.push(Self::expand_line_embeds_conn(
+                conn,
+                current_path,
+                current_full_content,
+                line,
+                visited,
+                depth,
+            )?);
+        }
+
+        Ok(out_lines.join("\n"))
+    }
+
+    fn expand_line_embeds_conn(
+        conn: &Connection,
+        current_path: &str,
+        current_full_content: &str,
+        line: &str,
+        visited: &mut HashSet<(String, Option<String>)>,
+        depth: usize,
+    ) -> Result<String> {
+        let bytes = line.as_bytes();
+        let mut out = String::with_capacity(line.len());
+        let mut i = 0usize;
+
+        while i < bytes.len() {
+            // Skip inline code spans untouched
+            if bytes[i] == b'`' {
+                let start = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                let tick_len = i - start;
+                let mut found_close = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'`' {
+                        let c_start = i;
+                        while i < bytes.len() && bytes[i] == b'`' {
+                            i += 1;
+                        }
+                        if i - c_start == tick_len {
+                            found_close = true;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                let end = if found_close { i } else { bytes.len() };
+                out.push_str(&line[start..end]);
+                i = end;
+                continue;
+            }
+
+            // Detect `![[...]]`
+            if i + 2 < bytes.len()
+                && bytes[i] == b'!'
+                && bytes[i + 1] == b'['
+                && bytes[i + 2] == b'['
+            {
+                if let Some(rel_close) = line[i + 3..].find("]]") {
+                    let inner = &line[i + 3..i + 3 + rel_close];
+                    if !inner.contains('[') && !inner.contains(']') {
+                        if let Some((target_opt, heading_opt)) = parse_embed_inner(inner) {
+                            let resolved_embed = match target_opt {
+                                Some(ref target_name) => {
+                                    if let Some(target_path) =
+                                        Self::resolve_note_path_conn(conn, target_name)?
+                                    {
+                                        let target_full: Option<String> = conn
+                                            .query_row(
+                                                "SELECT content FROM notes WHERE path = ?1",
+                                                params![target_path],
+                                                |r| r.get(0),
+                                            )
+                                            .optional()?;
+                                        target_full.map(|body| (target_path, body))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                None => Some((
+                                    current_path.to_string(),
+                                    current_full_content.to_string(),
+                                )),
+                            };
+
+                            if let Some((target_path, target_full_body)) = resolved_embed {
+                                let visit_key = (
+                                    target_path.clone(),
+                                    heading_opt.as_ref().map(|h| h.to_lowercase()),
+                                );
+                                if !visited.contains(&visit_key) {
+                                    let extracted_opt = match &heading_opt {
+                                        Some(h) => extract_section(&target_full_body, h),
+                                        None => Some(target_full_body.trim_end().to_string()),
+                                    };
+                                    if let Some(extracted_text) = extracted_opt {
+                                        visited.insert(visit_key.clone());
+                                        let expanded_nested = Self::expand_transclusions_conn(
+                                            conn,
+                                            &target_path,
+                                            &target_full_body,
+                                            &extracted_text,
+                                            visited,
+                                            depth + 1,
+                                        )?;
+                                        visited.remove(&visit_key);
+
+                                        let label = match &heading_opt {
+                                            Some(h) => format!("{target_path}#{h}"),
+                                            None => target_path,
+                                        };
+                                        if !out.is_empty() && !out.ends_with('\n') {
+                                            out.push('\n');
+                                        }
+                                        out.push_str(&format!(
+                                            "<!-- embed: {label} -->\n{expanded_nested}\n<!-- /embed -->"
+                                        ));
+                                        i = i + 3 + rel_close + 2;
+                                        if i < bytes.len() {
+                                            out.push('\n');
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+
+        Ok(out)
     }
 
     /// Phase 1 Tool: `get_neighbors(path)`
@@ -1353,6 +1696,9 @@ impl KnowledgeDb {
                   LOWER(l.target_note) = ?2
                   OR (INSTR(l.target_note, '/') = 0 AND LOWER(l.target_note) = ?3)
                   OR (INSTR(l.target_note, '/') > 0 AND ?2 LIKE '%/' || LOWER(l.target_note))
+                  OR LOWER(l.target_note) IN (
+                      SELECT LOWER(alias) FROM note_aliases WHERE note_path = ?1
+                  )
               )
             ORDER BY l.source_path ASC
             "#,
@@ -1406,6 +1752,250 @@ impl KnowledgeDb {
             .query_map(params![note_path], |r| r.get::<_, String>(0))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(tags)
+    }
+
+    pub(crate) fn fetch_aliases_for_note(
+        conn: &Connection,
+        note_path: &str,
+    ) -> Result<Vec<String>> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT alias FROM note_aliases WHERE note_path = ?1 ORDER BY rowid ASC",
+        )?;
+        let aliases = stmt
+            .query_map(params![note_path], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(aliases)
+    }
+
+    /// Phase 5 Feature #1: Query Markdown tasks (`- [ ]` / `- [x]`) across the vault with
+    /// optional status, folder, tag (inline task tag OR note tag), note path, and text filters.
+    pub fn query_tasks(&self, q: &TaskQuery) -> Result<Vec<TaskItem>> {
+        let status_filter: Option<bool> = match q.status.as_deref().map(str::trim) {
+            None | Some("") => Some(false),
+            Some(s)
+                if s.eq_ignore_ascii_case("open")
+                    || s.eq_ignore_ascii_case("todo")
+                    || s.eq_ignore_ascii_case("incomplete") =>
+            {
+                Some(false)
+            }
+            Some(s) if s.eq_ignore_ascii_case("completed") || s.eq_ignore_ascii_case("done") => {
+                Some(true)
+            }
+            Some(s) if s.eq_ignore_ascii_case("all") => None,
+            Some(other) => bail!(
+                "Invalid task status '{other}': expected 'open', 'completed', or 'all'"
+            ),
+        };
+
+        let limit = q.limit.unwrap_or(50).clamp(1, 500);
+        let conn = self.lock_conn()?;
+
+        let resolved_note = match q.note_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => match Self::resolve_note_path_conn(&conn, p)? {
+                Some(resolved) => Some(resolved),
+                None => return Ok(Vec::new()),
+            },
+            None => None,
+        };
+
+        let folder_prefix = q
+            .folder
+            .as_deref()
+            .map(|f| normalize_rel_path_input(f).trim_end_matches('/').to_lowercase())
+            .filter(|f| !f.is_empty());
+
+        let required_tag = q
+            .tag
+            .as_deref()
+            .and_then(crate::parser::normalize_tag);
+
+        let text_needle = q
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT t.note_path, n.title, t.line, t.completed, t.text, t.tags_text, t.heading
+            FROM tasks t
+            JOIN notes n ON n.path = t.note_path
+            ORDER BY t.completed ASC, n.updated_at DESC, t.note_path ASC, t.line ASC
+            "#,
+        )?;
+
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)? as usize,
+                r.get::<_, i64>(3)? != 0,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })?;
+
+        let mut note_tags_cache: HashMap<String, Vec<String>> = HashMap::new();
+        let mut results = Vec::new();
+
+        for row in rows {
+            let (note_path, note_title, line, completed, text, tags_text, heading) = row?;
+
+            if let Some(want_done) = status_filter {
+                if completed != want_done {
+                    continue;
+                }
+            }
+
+            if let Some(ref target_note) = resolved_note {
+                if &note_path != target_note {
+                    continue;
+                }
+            }
+
+            if let Some(ref prefix) = folder_prefix {
+                let lower_path = note_path.to_lowercase();
+                let with_slash = format!("{prefix}/");
+                if !lower_path.starts_with(&with_slash) && &lower_path != prefix {
+                    continue;
+                }
+            }
+
+            let inline_tags: Vec<String> = tags_text
+                .split_whitespace()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+
+            if let Some(ref req_tag) = required_tag {
+                let has_inline = inline_tags.iter().any(|t| t == req_tag);
+                let has_note_tag = if has_inline {
+                    true
+                } else {
+                    let ntags = match note_tags_cache.get(&note_path) {
+                        Some(cached) => cached,
+                        None => {
+                            let fetched = Self::fetch_tags_for_note(&conn, &note_path)?;
+                            note_tags_cache.entry(note_path.clone()).or_insert(fetched)
+                        }
+                    };
+                    ntags.iter().any(|t| t == req_tag)
+                };
+                if !has_inline && !has_note_tag {
+                    continue;
+                }
+            }
+
+            if let Some(ref needle) = text_needle {
+                let in_text = text.to_lowercase().contains(needle);
+                let in_heading = heading
+                    .as_ref()
+                    .is_some_and(|h| h.to_lowercase().contains(needle));
+                if !in_text && !in_heading {
+                    continue;
+                }
+            }
+
+            results.push(TaskItem {
+                path: note_path,
+                note_title,
+                line,
+                completed,
+                text,
+                heading,
+                tags: inline_tags,
+            });
+
+            if results.len() >= limit {
+                break;
+            }
+        }
+
+        Ok(results)
+    }
+
+    /// Force a full clean re-parse and optional vector rebuild of the entire vault (`mnemos reindex`).
+    pub fn force_reindex_vault(
+        &self,
+        config: &AppConfig,
+        embedder: Option<&dyn Embedder>,
+    ) -> Result<(SyncStats, EmbedSyncStats)> {
+        {
+            let mut conn = self.lock_conn()?;
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                r#"
+                DROP TABLE IF EXISTS chunks_vec;
+                DELETE FROM note_chunks;
+                DELETE FROM notes_fts;
+                DELETE FROM links;
+                DELETE FROM tags;
+                DELETE FROM note_aliases;
+                DELETE FROM tasks;
+                DELETE FROM notes;
+                DELETE FROM kb_meta WHERE key IN ('embed_model', 'embed_dim');
+                "#,
+            )?;
+            tx.commit()?;
+        }
+
+        let sync_stats = self.sync_vault(config)?;
+        let embed_stats = match embedder {
+            Some(emb) => self.sync_missing_embeddings(emb)?,
+            None => EmbedSyncStats::default(),
+        };
+        Ok((sync_stats, embed_stats))
+    }
+
+    /// Collect SQLite, FTS5, `sqlite-vec`, and index health metrics (`mnemos doctor` & `mnemos stats`).
+    pub fn health_info(&self) -> Result<DbHealthInfo> {
+        let conn = self.lock_conn()?;
+        let sqlite_version: String =
+            conn.query_row("SELECT sqlite_version()", [], |r| r.get(0))?;
+        let sqlite_vec_version: String =
+            conn.query_row("SELECT vec_version()", [], |r| r.get(0))?;
+        let journal_mode: String =
+            conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        let schema_version = Self::get_meta_conn(&conn, "schema_version")?
+            .unwrap_or_else(|| "1".to_string());
+        let embed_model = Self::get_meta_conn(&conn, "embed_model")?;
+        let embed_dim = Self::get_meta_conn(&conn, "embed_dim")?
+            .and_then(|s| s.parse::<usize>().ok());
+
+        let total_notes: usize =
+            conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get::<_, i64>(0))? as usize;
+        let total_aliases: usize = conn
+            .query_row("SELECT COUNT(*) FROM note_aliases", [], |r| r.get::<_, i64>(0))?
+            as usize;
+        let total_tasks: usize =
+            conn.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get::<_, i64>(0))? as usize;
+        let completed_tasks: usize = conn.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE completed = 1",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? as usize;
+        let open_tasks = total_tasks.saturating_sub(completed_tasks);
+        let embedded_chunks: usize = conn
+            .query_row("SELECT COUNT(*) FROM note_chunks", [], |r| r.get::<_, i64>(0))?
+            as usize;
+
+        Ok(DbHealthInfo {
+            sqlite_version,
+            sqlite_vec_version,
+            journal_mode,
+            schema_version,
+            total_notes,
+            total_aliases,
+            total_tasks,
+            open_tasks,
+            completed_tasks,
+            embedded_chunks,
+            embed_model,
+            embed_dim,
+        })
     }
 }
 

@@ -6,9 +6,11 @@ use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{
-        Implementation, ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams,
-        ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
-        ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig,
+        GetPromptRequestParams, GetPromptResponse, GetPromptResult, Implementation,
+        ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams,
+        Prompt, PromptArgument, PromptMessage, ReadResourceRequestParams, ReadResourceResponse,
+        ReadResourceResult, Resource, ResourceContents, ResourceTemplate, Role, ServerCapabilities,
+        ServerConfig,
     },
     schemars::{self, JsonSchema},
     service::RequestContext,
@@ -18,12 +20,12 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::config::AppConfig;
-use crate::db::{KnowledgeDb, SearchFilter, parse_flexible_timestamp};
+use crate::db::{KnowledgeDb, SearchFilter, TaskQuery, parse_flexible_timestamp};
 use crate::embed::Embedder;
 use crate::graph::NoteQuery;
 use crate::writer::{
     SectionEditMode, append_daily_note, append_note, create_note, delete_vault_note,
-    move_vault_note, update_frontmatter, update_note_section,
+    move_vault_note, toggle_task, update_frontmatter, update_note_section,
 };
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -87,8 +89,51 @@ pub struct NotePathParams {
 pub struct ReadNoteParams {
     /// Vault-relative path to the Markdown note (e.g. "Projects/Architecture.md" or note name).
     pub path: String,
-    /// Optional Markdown heading name. If provided, returns only the content under that heading section.
     pub heading: Option<String>,
+    /// If `true`, recursively expands Obsidian transclusions (`![[Note]]`, `![[Note#Heading]]`) up to depth 3 (default: `false`).
+    pub expand_embeds: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct QueryTasksParams {
+    /// `"open"` (default), `"completed"`, or `"all"`.
+    pub status: Option<String>,
+    /// Optional vault subfolder scope.
+    pub folder: Option<String>,
+    /// Optional tag filter (task inline tag or note tag).
+    pub tag: Option<String>,
+    /// Restrict to a single note (path or name).
+    pub note_path: Option<String>,
+    /// Case-insensitive substring match on task text or section heading.
+    pub query: Option<String>,
+    /// Maximum tasks to return (default 50, max 500).
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ToggleTaskParams {
+    /// Note path or name containing the task.
+    pub path: String,
+    /// 1-based file line number of the task (as returned by `query_tasks`).
+    pub line: Option<usize>,
+    /// Alternative to `line`: unique case-insensitive substring of the task text.
+    pub task_text: Option<String>,
+    /// Explicit target state; omit to flip the current state.
+    pub completed: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ContextPackParams {
+    /// Natural-language topic or question to gather context for.
+    pub query: String,
+    /// Approximate token budget for the whole pack (default 3000, ~4 chars/token).
+    pub max_tokens: Option<usize>,
+    /// Optional vault subfolder scope.
+    pub folder: Option<String>,
+    /// Optional required tags (AND).
+    pub tags: Option<Vec<String>>,
+    /// Also include short summaries of 1-hop linked notes (default: `false`).
+    pub include_neighbors: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -403,10 +448,11 @@ impl MnemosServer {
         let db = self.db.clone();
         let path_arg = params.path;
         let heading_arg = params.heading;
+        let expand = params.expand_embeds.unwrap_or(false);
 
         let note = tokio::task::spawn_blocking({
             let path_arg = path_arg.clone();
-            move || db.read_note(&path_arg, heading_arg.as_deref())
+            move || db.read_note_with_options(&path_arg, heading_arg.as_deref(), expand)
         })
         .await
         .map_err(internal_join_err)?
@@ -768,6 +814,111 @@ impl MnemosServer {
 
         serde_json::to_string(&res).map_err(internal_json_err)
     }
+
+    // =========================================================================
+    // Phase 5: Tasks, RAG Context Pack
+    // =========================================================================
+
+    #[tool(
+        name = "query_tasks",
+        description = "List Markdown checkbox tasks (`- [ ]` / `- [x]`) across the vault, filterable by status (open/completed/all), folder, tag, note, and text. Returns file line numbers usable with `toggle_task`.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn query_tasks_tool(
+        &self,
+        Parameters(params): Parameters<QueryTasksParams>,
+    ) -> Result<String, McpError> {
+        let q = TaskQuery {
+            status: params.status,
+            folder: params.folder,
+            tag: params.tag,
+            note_path: params.note_path,
+            query: params.query,
+            limit: params.limit,
+        };
+        let db = self.db.clone();
+        let rows = tokio::task::spawn_blocking(move || db.query_tasks(&q))
+            .await
+            .map_err(internal_join_err)?
+            .map_err(|e| McpError::invalid_params(format!("{e:#}"), None))?;
+        serde_json::to_string(&rows).map_err(internal_json_err)
+    }
+
+    #[tool(
+        name = "toggle_task",
+        description = "Check/uncheck a Markdown task checkbox by `line` (from `query_tasks`) or unique `task_text`, rewriting only that line and re-indexing immediately.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn toggle_task_tool(
+        &self,
+        Parameters(params): Parameters<ToggleTaskParams>,
+    ) -> Result<String, McpError> {
+        let cfg = self.config.clone();
+        let db = self.db.clone();
+        let emb = self.embedder.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            toggle_task(
+                &cfg,
+                &db,
+                emb.as_ref(),
+                &params.path,
+                params.line,
+                params.task_text.as_deref(),
+                params.completed,
+            )
+        })
+        .await
+        .map_err(internal_join_err)?
+        .map_err(write_op_err)?;
+        serde_json::to_string(&res).map_err(internal_json_err)
+    }
+
+    #[tool(
+        name = "build_context_pack",
+        description = "One-shot RAG: runs hybrid search and packs the most relevant note sections (optionally plus 1-hop neighbor summaries) with citations into a single response within an approximate token budget.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn build_context_pack_tool(
+        &self,
+        Parameters(params): Parameters<ContextPackParams>,
+    ) -> Result<String, McpError> {
+        let filter = SearchFilter {
+            folder: params.folder,
+            tags: params.tags.unwrap_or_default(),
+            updated_after: None,
+        };
+        let db = self.db.clone();
+        let emb = self.embedder.clone();
+        let neighbors = params.include_neighbors.unwrap_or(false);
+        let pack = tokio::task::spawn_blocking(move || {
+            db.build_context_pack(
+                &params.query,
+                params.max_tokens,
+                &filter,
+                neighbors,
+                emb.as_deref(),
+            )
+        })
+        .await
+        .map_err(internal_join_err)?
+        .map_err(internal_db_err)?;
+        serde_json::to_string(&pack).map_err(internal_json_err)
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -777,12 +928,103 @@ impl ServerHandler for MnemosServer {
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
+                .enable_prompts()
                 .build(),
         )
         .with_server_info(Implementation::new("mnemos", env!("CARGO_PKG_VERSION")))
         .with_instructions(
             "Mnemos: S-Tier Obsidian Knowledge Base & Agentic Memory MCP server. Search via `hybrid_search`, `search_notes`, `semantic_search`, or structured `query_notes`; explore graph & vault health via `get_note_outline`, `get_neighbors`, `traverse_graph`, `analyze_vault`, and `list_tags`; read sections via `read_note(path, heading)` or `obsidian://` resources; write & refactor safely via `create_note`, `update_note_section`, `append_note`, `update_frontmatter`, `move_note`, `append_daily_note`, and `delete_note`.",
         )
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, McpError> {
+        let arg = |n: &str, d: &str, req: bool| {
+            PromptArgument::new(n).with_description(d).with_required(req)
+        };
+        Ok(ListPromptsResult::with_all_items(vec![
+            Prompt::new(
+                "synthesize-topic",
+                Some("Synthesize everything the vault knows about a topic, with wikilink citations"),
+                Some(vec![
+                    arg("topic", "Topic to synthesize", true),
+                    arg("folder", "Optional folder scope", false),
+                ]),
+            ),
+            Prompt::new(
+                "vault-gardening",
+                Some("Audit the vault for orphans, missing notes, and open tasks"),
+                Some(vec![arg("folder", "Optional folder scope", false)]),
+            ),
+            Prompt::new(
+                "weekly-review",
+                Some("Summarize recent progress and log insights to the daily note"),
+                Some(vec![arg("since_date", "YYYY-MM-DD (default: last 7 days)", false)]),
+            ),
+        ]))
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, McpError> {
+        let args = request.arguments.unwrap_or_default();
+        let get = |k: &str| {
+            args.get(k)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let (desc, text) = match request.name.as_str() {
+            "synthesize-topic" => {
+                let topic = get("topic")
+                    .ok_or_else(|| McpError::invalid_params("argument 'topic' is required", None))?;
+                let scope = get("folder")
+                    .map(|f| format!(" Restrict to folder `{f}`."))
+                    .unwrap_or_default();
+                (
+                    "Synthesize vault knowledge on a topic",
+                    format!(
+                        "Synthesize what my Obsidian vault knows about \"{topic}\".{scope}\n\n1. Call `build_context_pack` with query \"{topic}\" (include_neighbors=true).\n2. For the 1-2 most central notes, call `traverse_graph` (max_depth 2) to find related notes and read key sections with `read_note(path, heading)`.\n3. Write a structured synthesis, citing every claim with [[wikilinks]] to source notes. Flag contradictions and gaps."
+                    ),
+                )
+            }
+            "vault-gardening" => {
+                let scope = get("folder")
+                    .map(|f| format!(" Focus on folder `{f}`."))
+                    .unwrap_or_default();
+                (
+                    "Vault health & gardening report",
+                    format!(
+                        "Garden my vault.{scope}\n\n1. Call `analyze_vault` to list orphan notes, unresolved wikilinks and hub notes.\n2. Call `query_tasks` (status=open) to surface pending action items.\n3. Report: orphans worth linking (suggest target notes), top unresolved links worth creating as notes, and the most important open tasks. Do not modify anything until I confirm."
+                    ),
+                )
+            }
+            "weekly-review" => {
+                let since = get("since_date")
+                    .unwrap_or_else(|| "7 days ago (compute YYYY-MM-DD from today)".to_string());
+                (
+                    "Weekly review",
+                    format!(
+                        "Run a weekly review since {since}.\n\n1. Call `query_notes` with updated_after set to that date, sort_by updated_desc.\n2. Call `query_tasks` with status=completed and status=open.\n3. Summarize progress, decisions, and blockers with [[wikilinks]]. Then log a concise summary using `append_daily_note` under heading \"Weekly Review\"."
+                    ),
+                )
+            }
+            other => {
+                return Err(McpError::invalid_params(
+                    format!("Unknown prompt '{other}'"),
+                    None,
+                ));
+            }
+        };
+        Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
+            .with_description(desc)
+            .into())
     }
 
     async fn list_resources(

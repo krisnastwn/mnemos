@@ -33,6 +33,11 @@ static INLINE_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
 static FENCE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(`{3,}|~{3,})").expect("valid code fence regex"));
 
+static TASK_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(\s*(?:[-*+]|\d+[.)])\s+\[)([ xX])(\]\s+)(.+)$")
+        .expect("valid markdown task regex")
+});
+
 /// Structured Markdown heading metadata.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Heading {
@@ -48,6 +53,18 @@ pub struct WikiLink {
     pub raw_link: String,
 }
 
+/// Extracted Markdown task / checkbox item (`- [ ]` or `- [x]`) outside fenced code blocks.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ParsedTask {
+    /// 1-based line number in the raw Markdown file (including YAML frontmatter).
+    pub line: usize,
+    pub completed: bool,
+    pub text: String,
+    pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heading: Option<String>,
+}
+
 /// Complete parsed representation of a single Obsidian Markdown note.
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -60,6 +77,7 @@ pub struct ParsedNote {
     pub headings_json: String,
     pub links: Vec<WikiLink>,
     pub tags: Vec<String>,
+    pub tasks: Vec<ParsedTask>,
     pub content: String,
     pub content_hash: String,
 }
@@ -83,6 +101,14 @@ pub fn parse_note(rel_path: &str, raw: &str) -> ParsedNote {
     let normalized_raw = raw.replace("\r\n", "\n");
 
     let (frontmatter, body) = split_frontmatter(&normalized_raw);
+    let fm_line_offset = if body.is_empty() {
+        0
+    } else {
+        normalized_raw
+            .rfind(body.as_str())
+            .map(|pos| normalized_raw[..pos].bytes().filter(|&b| b == b'\n').count())
+            .unwrap_or(0)
+    };
     let frontmatter_json =
         serde_json::to_string(&frontmatter).unwrap_or_else(|_| "{}".to_string());
 
@@ -92,11 +118,14 @@ pub fn parse_note(rel_path: &str, raw: &str) -> ParsedNote {
 
     let mut headings = Vec::new();
     let mut links = Vec::new();
+    let mut tasks = Vec::new();
 
     let mut active_fence: Option<(char, usize)> = None;
+    let mut current_heading: Option<String> = None;
 
     for (idx, line) in body.lines().enumerate() {
         let line_num = idx + 1;
+        let file_line_num = fm_line_offset + line_num;
 
         if update_fence_state(line, &mut active_fence) {
             continue;
@@ -110,6 +139,7 @@ pub fn parse_note(rel_path: &str, raw: &str) -> ParsedNote {
             let level = caps[1].len() as u8;
             let text = caps[2].trim().to_string();
             if !text.is_empty() {
+                current_heading = Some(text.clone());
                 headings.push(Heading {
                     level,
                     text,
@@ -120,6 +150,24 @@ pub fn parse_note(rel_path: &str, raw: &str) -> ParsedNote {
 
         // Strip inline backtick code spans before scanning for wikilinks and inline #tags
         let cleaned_line = INLINE_CODE_RE.replace_all(line, " ");
+
+        // Extract Markdown checkbox tasks (`- [ ]` / `- [x]`)
+        if let Some((_prefix, completed, _sep, raw_task_text)) = match_task_line(line) {
+            let cleaned_task = INLINE_CODE_RE.replace_all(&raw_task_text, " ");
+            let mut task_tag_set = BTreeSet::new();
+            for caps in INLINE_TAG_RE.captures_iter(&cleaned_task) {
+                if let Some(tag) = normalize_tag(&caps[1]) {
+                    task_tag_set.insert(tag);
+                }
+            }
+            tasks.push(ParsedTask {
+                line: file_line_num,
+                completed,
+                text: raw_task_text.trim().to_string(),
+                tags: task_tag_set.into_iter().collect(),
+                heading: current_heading.clone(),
+            });
+        }
 
         // Extract [[wikilinks]]
         for caps in WIKILINK_RE.captures_iter(&cleaned_line) {
@@ -154,6 +202,7 @@ pub fn parse_note(rel_path: &str, raw: &str) -> ParsedNote {
         headings_json,
         links,
         tags,
+        tasks,
         content: body,
         content_hash,
     }
@@ -276,6 +325,53 @@ pub fn split_frontmatter_detailed(raw: &str) -> (Value, String, bool) {
 fn split_frontmatter(raw: &str) -> (Value, String) {
     let (fm, body, _) = split_frontmatter_detailed(raw);
     (fm, body)
+}
+
+/// Match a Markdown checkbox task line (`- [ ] text`, `* [x] text`, `1. [X] text`),
+/// returning `(prefix_up_to_bracket, is_completed, closing_bracket_and_spaces, raw_text)`.
+pub fn match_task_line(line: &str) -> Option<(String, bool, String, String)> {
+    let caps = TASK_LINE_RE.captures(line)?;
+    let prefix = caps[1].to_string();
+    let completed = !caps[2].trim().is_empty();
+    let sep = caps[3].to_string();
+    let text = caps[4].trim_end().to_string();
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some((prefix, completed, sep, text))
+    }
+}
+
+/// Parse the inner target of an Obsidian transclusion `![[Target#Heading|Alias]]` or `![[#LocalHeading]]`.
+/// Returns `Some((optional_target_note, optional_heading))` for Markdown note embeds,
+/// or `None` for non-markdown attachments (`![[diagram.png]]`, `![[doc.pdf]]`).
+pub fn parse_embed_inner(inner: &str) -> Option<(Option<String>, Option<String>)> {
+    let before_pipe = inner
+        .split('|')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('\\')
+        .trim();
+    if before_pipe.is_empty() {
+        return None;
+    }
+
+    if let Some(local_anchor) = before_pipe.strip_prefix('#') {
+        let heading = local_anchor.split('^').next().unwrap_or("").trim();
+        if heading.is_empty() {
+            return None;
+        }
+        return Some((None, Some(heading.to_string())));
+    }
+
+    let target_note = normalize_wikilink_target(inner)?;
+    let heading = before_pipe
+        .split_once('#')
+        .map(|(_, anchor)| anchor.split('^').next().unwrap_or("").trim().to_string())
+        .filter(|h| !h.is_empty());
+
+    Some((Some(target_note), heading))
 }
 
 /// Match an ATX Markdown heading line (`#` to `######`), returning `(level, trimmed_text)`.
@@ -603,5 +699,41 @@ Benchmarks and latency numbers.
 
         // Missing heading returns None
         assert!(extract_section(md, "Nonexistent Section").is_none());
+    }
+
+    #[test]
+    fn test_task_extraction_line_numbers_headings_and_fences() {
+        let md = r#"---
+title: Sprint Plan
+tags: [sprint]
+---
+# Roadmap
+
+- [ ] Design schema v2 #backend
+- [x] Ship hybrid search #ai/rag
+
+```markdown
+- [ ] Fake task inside fenced block #ignored
+```
+
+## Polish
+  * [X] Write docs
+"#;
+        let parsed = parse_note("Projects/Sprint.md", md);
+        assert_eq!(parsed.tasks.len(), 3);
+        assert_eq!(parsed.tasks[0].line, 7);
+        assert!(!parsed.tasks[0].completed);
+        assert_eq!(parsed.tasks[0].text, "Design schema v2 #backend");
+        assert_eq!(parsed.tasks[0].tags, vec!["backend"]);
+        assert_eq!(parsed.tasks[0].heading.as_deref(), Some("Roadmap"));
+
+        assert_eq!(parsed.tasks[1].line, 8);
+        assert!(parsed.tasks[1].completed);
+        assert_eq!(parsed.tasks[1].tags, vec!["ai/rag"]);
+
+        assert_eq!(parsed.tasks[2].line, 15);
+        assert!(parsed.tasks[2].completed);
+        assert_eq!(parsed.tasks[2].text, "Write docs");
+        assert_eq!(parsed.tasks[2].heading.as_deref(), Some("Polish"));
     }
 }

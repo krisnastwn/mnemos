@@ -10,6 +10,7 @@
 - **Multi-Hop Knowledge Graph & Vault Health:** 1-hop neighbors (`get_neighbors`), multi-hop BFS + shortest connecting path (`traverse_graph`), and vault health audits (`analyze_vault`: folder stats, **orphan notes**, **unresolved/dangling `[[wikilinks]]`**, and **top hub notes**).
 - **Link-Refactoring Write-Back & Episodic Memory:** Surgical heading edits (`update_note_section`), frontmatter/tag patching (`update_frontmatter`), **`move_note` with automatic vault-wide `[[wikilink]]` refactoring** (ignoring code blocks while preserving `#anchors` and `|aliases`), timestamped daily memory logging (`append_daily_note`), and safe `.trash/` deletion (`delete_note`).
 - **Native `obsidian://` MCP Resources:** Exposes `obsidian://vault/overview`, `obsidian://note/{path}` (with top 100 recent notes pre-listed for instant `@mention` UI pickers), and `obsidian://tag/{tag}`.
+- **Tasks, Aliases & Transclusion (v1.0):** `query_tasks` / `toggle_task` over Markdown checkboxes, frontmatter `aliases` resolved across the whole graph, `read_note(expand_embeds=true)` for `![[Note#Heading]]`, one-shot `build_context_pack` RAG, and 3 native MCP Prompts (`synthesize-topic`, `vault-gardening`, `weekly-review`).
 - **Strict `stdio` Hygiene:** All `tracing` logs go strictly to `stderr` so `stdout` stays 100% clean for MCP JSON-RPC frames.
 
 ## Build & Test
@@ -25,6 +26,13 @@ cargo build --release
 The compiled binary is produced at `./target/release/mnemos`.
 
 ## CLI Usage & Environment Variables
+
+```bash
+mnemos --vault /path/to/Vault            # same as `mnemos serve`
+mnemos doctor --vault /path/to/Vault     # diagnose SQLite/FTS5/sqlite-vec/embedding endpoint
+mnemos stats  --vault /path/to/Vault     # vault health report
+mnemos reindex --vault /path/to/Vault    # full clean rebuild
+```
 
 ```bash
 mnemos --vault /path/to/ObsidianVault \
@@ -84,7 +92,7 @@ mnemos --vault /path/to/ObsidianVault \
 }
 ```
 
-## Exposed MCP Tools (17 Tools) & MCP Resources
+## Exposed MCP Tools (20 Tools) & MCP Resources
 
 ### Search & Structured Query (4 Tools)
 1. **`hybrid_search(query, limit?, folder?, tags?, updated_after?)`** — Reciprocal Rank Fusion combining FTS5 `bm25` + `sqlite-vec` KNN.
@@ -108,6 +116,16 @@ mnemos --vault /path/to/ObsidianVault \
 15. **`move_note(from_path, to_path, update_backlinks?, overwrite?)`** — Moves/renames a note and automatically updates `[[wikilinks]]` across all backlinking notes.
 16. **`append_daily_note(entry, heading?, folder?, date?, tags?, prepend_timestamp?)`** — Logs timestamped episodic agent memories or journal entries into `Daily/YYYY-MM-DD.md`.
 17. **`delete_note(path, move_to_trash?)`** — Safely moves a note to `<vault>/.trash/` by default and cleans all indexes.
+
+### Tasks & RAG (3 Tools, v1.0)
+18. **`query_tasks(status?, folder?, tag?, note_path?, query?, limit?)`** — Open/completed Markdown checkboxes with file line numbers.
+19. **`toggle_task(path, line? | task_text?, completed?)`** — Flip a single checkbox line and re-index.
+20. **`build_context_pack(query, max_tokens?, folder?, tags?, include_neighbors?)`** — Token-budgeted cited context in one call.
+
+`read_note` also accepts `expand_embeds` (recursive `![[...]]` transclusion, depth 3, cycle-safe).
+
+### Native MCP Prompts
+`synthesize-topic`, `vault-gardening`, `weekly-review`.
 
 ### Native MCP Resources (`obsidian://`)
 - **`obsidian://vault/overview`** — Live JSON health & structure overview of the vault.

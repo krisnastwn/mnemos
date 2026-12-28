@@ -6,6 +6,39 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::db::{KnowledgeDb, SearchFilter, note_matches_filter, strip_md_suffix};
+use crate::embed::Embedder;
+use crate::parser::extract_section;
+
+/// One cited passage packed into a `build_context_pack` response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextItem {
+    pub path: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heading: Option<String>,
+    /// `"match"` (search hit) or `"neighbor"` (1-hop linked note).
+    pub relation: String,
+    pub content: String,
+}
+
+/// Token-budgeted RAG context returned by `build_context_pack`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextPack {
+    pub query: String,
+    pub max_tokens: usize,
+    pub estimated_tokens: usize,
+    pub truncated: bool,
+    pub items: Vec<ContextItem>,
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let t = text.trim();
+    if t.chars().count() <= max_chars {
+        return t.to_string();
+    }
+    let prefix: String = t.chars().take(max_chars).collect();
+    format!("{}…", prefix.trim_end())
+}
 
 /// Dataview-style structured metadata & frontmatter query specification.
 #[derive(Debug, Clone, Default)]
@@ -158,6 +191,101 @@ impl KnowledgeDb {
         Ok(matched)
     }
 
+    /// Phase 5 Feature #4: one-shot RAG context builder packing the most relevant sections
+    /// (plus optional 1-hop neighbor summaries) within an approximate token budget (~4 chars/token).
+    pub fn build_context_pack(
+        &self,
+        query: &str,
+        max_tokens: Option<usize>,
+        filter: &SearchFilter,
+        include_neighbors: bool,
+        embedder: Option<&dyn Embedder>,
+    ) -> Result<ContextPack> {
+        let budget_tokens = max_tokens.unwrap_or(3000).clamp(200, 32000);
+        let budget_chars = budget_tokens * 4;
+        let hits = self.hybrid_search_filtered(query, Some(8), embedder, filter)?;
+
+        let mut items: Vec<ContextItem> = Vec::new();
+        let mut used = 0usize;
+        let mut truncated = false;
+        let mut seen: HashSet<(String, Option<String>)> = HashSet::new();
+        let per_item_cap = (budget_chars / hits.len().clamp(1, 5)).max(400);
+
+        for hit in &hits {
+            let Some(note) = self.read_note(&hit.path, None)? else {
+                continue;
+            };
+            let (heading, body) = match hit
+                .heading
+                .as_deref()
+                .and_then(|h| extract_section(&note.content, h).map(|s| (h.to_string(), s)))
+            {
+                Some((h, s)) => (Some(h), s),
+                None => (None, note.content.clone()),
+            };
+            if !seen.insert((hit.path.clone(), heading.clone())) {
+                continue;
+            }
+            let remaining = budget_chars.saturating_sub(used);
+            if remaining < 120 {
+                truncated = true;
+                break;
+            }
+            let cap = per_item_cap.min(remaining);
+            if body.chars().count() > cap {
+                truncated = true;
+            }
+            let content = truncate_chars(&body, cap);
+            used += content.chars().count() + hit.path.len() + 20;
+            items.push(ContextItem {
+                path: hit.path.clone(),
+                title: hit.title.clone(),
+                heading,
+                relation: "match".into(),
+                content,
+            });
+        }
+
+        if include_neighbors {
+            let top_paths: Vec<String> = items.iter().take(3).map(|i| i.path.clone()).collect();
+            'outer: for p in top_paths {
+                let Some(nb) = self.get_neighbors(&p)? else {
+                    continue;
+                };
+                for link in nb.outgoing_links.iter().filter_map(|l| l.resolved_path.clone()) {
+                    if items.iter().any(|i| i.path == link) {
+                        continue;
+                    }
+                    let remaining = budget_chars.saturating_sub(used);
+                    if remaining < 200 {
+                        truncated = true;
+                        break 'outer;
+                    }
+                    let Some(note) = self.read_note(&link, None)? else {
+                        continue;
+                    };
+                    let content = truncate_chars(&note.content, 300.min(remaining));
+                    used += content.chars().count() + link.len() + 20;
+                    items.push(ContextItem {
+                        path: link,
+                        title: note.title,
+                        heading: None,
+                        relation: "neighbor".into(),
+                        content,
+                    });
+                }
+            }
+        }
+
+        Ok(ContextPack {
+            query: query.to_string(),
+            max_tokens: budget_tokens,
+            estimated_tokens: used / 4,
+            truncated,
+            items,
+        })
+    }
+
     /// Check if two or more notes in the vault share the same filename stem (case-insensitive).
     pub fn count_notes_with_stem(&self, stem: &str) -> Result<usize> {
         let conn = self.lock_conn()?;
@@ -218,6 +346,7 @@ impl KnowledgeDb {
         let all_notes: Vec<(String, String)> = notes_stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        let all_aliases = fetch_all_aliases(&conn)?;
 
         let total_notes = all_notes.len();
         let total_unique_tags: usize = conn.query_row(
@@ -239,7 +368,7 @@ impl KnowledgeDb {
         let total_links = raw_links.len();
 
         // Build fast lookup tables to resolve `target_note` -> `resolved_path` in memory in O(1)
-        let resolver = InMemoryLinkResolver::build(&all_notes);
+        let resolver = InMemoryLinkResolver::build(&all_notes, &all_aliases);
         let title_by_path: HashMap<&str, &str> = all_notes
             .iter()
             .map(|(p, t)| (p.as_str(), t.as_str()))
@@ -383,7 +512,8 @@ impl KnowledgeDb {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let title_map: HashMap<String, String> = all_notes.iter().cloned().collect();
-        let resolver = InMemoryLinkResolver::build(&all_notes);
+        let all_aliases = fetch_all_aliases(&conn)?;
+        let resolver = InMemoryLinkResolver::build(&all_notes, &all_aliases);
 
         let mut links_stmt = conn.prepare("SELECT source_path, target_note FROM links")?;
         let raw_links: Vec<(String, String)> = links_stmt
@@ -491,14 +621,33 @@ impl KnowledgeDb {
 }
 
 /// Fast in-memory Obsidian wikilink target resolver across all indexed vault notes.
+fn fetch_all_aliases(conn: &rusqlite::Connection) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare("SELECT note_path, alias FROM note_aliases")?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 struct InMemoryLinkResolver<'a> {
+    by_alias_lower: HashMap<String, &'a str>,
     by_no_ext_lower: HashMap<String, &'a str>,
     by_stem_lower: HashMap<String, &'a str>,
     all_no_ext: Vec<(String, &'a str)>,
 }
 
 impl<'a> InMemoryLinkResolver<'a> {
-    fn build(all_notes: &'a [(String, String)]) -> Self {
+    fn build(all_notes: &'a [(String, String)], aliases: &[(String, String)]) -> Self {
+        let path_ref: HashMap<&str, &'a str> = all_notes
+            .iter()
+            .map(|(p, _)| (p.as_str(), p.as_str()))
+            .collect();
+        let mut by_alias_lower: HashMap<String, &'a str> = HashMap::new();
+        for (path, alias) in aliases {
+            if let Some(&p) = path_ref.get(path.as_str()) {
+                by_alias_lower.entry(alias.to_lowercase()).or_insert(p);
+            }
+        }
         let mut by_no_ext_lower = HashMap::with_capacity(all_notes.len());
         let mut by_stem_lower: HashMap<String, &'a str> = HashMap::with_capacity(all_notes.len());
         let mut all_no_ext = Vec::with_capacity(all_notes.len());
@@ -526,6 +675,7 @@ impl<'a> InMemoryLinkResolver<'a> {
         }
 
         Self {
+            by_alias_lower,
             by_no_ext_lower,
             by_stem_lower,
             all_no_ext,
@@ -541,7 +691,10 @@ impl<'a> InMemoryLinkResolver<'a> {
             return Some(exact);
         }
         if !clean.contains('/') {
-            return self.by_stem_lower.get(&clean).copied();
+            if let Some(&p) = self.by_stem_lower.get(&clean) {
+                return Some(p);
+            }
+            return self.by_alias_lower.get(&clean).copied();
         }
         let suffix = format!("/{clean}");
         self.all_no_ext
@@ -549,6 +702,7 @@ impl<'a> InMemoryLinkResolver<'a> {
             .filter(|(no_ext, _)| no_ext.ends_with(&suffix))
             .min_by_key(|(_, orig)| orig.len())
             .map(|(_, orig)| *orig)
+            .or_else(|| self.by_alias_lower.get(&clean).copied())
     }
 }
 
@@ -685,6 +839,44 @@ mod tests {
         )?;
 
         db.sync_missing_embeddings(&embedder)?;
+
+        // Phase 5: aliases, tasks, transclusion, and context pack
+        db.upsert_if_changed(
+            "Notes/Gamma Alias.md",
+            "---\naliases: [GA Note]\n---\n# Gamma Alias\n\n## Part\n\nEmbedded body text.\n\n- [ ] open item #todo\n- [x] done item",
+        )?;
+        db.upsert_if_changed(
+            "Notes/Linker.md",
+            "# Linker\n\nSee [[GA Note]].\n\n![[Gamma Alias#Part]]\n\n![[Linker]]",
+        )?;
+        let nb = db.get_neighbors("Notes/Gamma Alias.md")?.unwrap();
+        assert!(nb.backlinks.iter().any(|b| b.source_path == "Notes/Linker.md"));
+        assert_eq!(
+            db.resolve_note_path("ga note")?.as_deref(),
+            Some("Notes/Gamma Alias.md")
+        );
+        let open = db.query_tasks(&crate::db::TaskQuery::default())?;
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].tags, vec!["todo"]);
+        let all = db.query_tasks(&crate::db::TaskQuery {
+            status: Some("all".into()),
+            ..Default::default()
+        })?;
+        assert_eq!(all.len(), 2);
+        let expanded = db
+            .read_note_with_options("Notes/Linker.md", None, true)?
+            .unwrap();
+        assert!(expanded.content.contains("Embedded body text."));
+        let pack = db.build_context_pack(
+            "database storage",
+            Some(500),
+            &SearchFilter::default(),
+            true,
+            Some(&embedder),
+        )?;
+        assert!(!pack.items.is_empty());
+        db.delete_note("Notes/Gamma Alias.md")?;
+        db.delete_note("Notes/Linker.md")?;
 
         // 1. Scoped search filter (`folder = "Projects"`, `tags = ["backend"]`)
         let filter = SearchFilter {
