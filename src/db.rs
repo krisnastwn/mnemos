@@ -36,6 +36,94 @@ fn ensure_sqlite_vec_registered() {
     });
 }
 
+/// Optional scope filters for `search_notes`, `semantic_search`, and `hybrid_search`.
+#[derive(Debug, Clone, Default)]
+pub struct SearchFilter {
+    pub folder: Option<String>,
+    pub tags: Vec<String>,
+    pub updated_after: Option<i64>,
+}
+
+impl SearchFilter {
+    pub fn is_active(&self) -> bool {
+        self.folder.as_ref().is_some_and(|f| !f.trim().is_empty())
+            || !self.tags.is_empty()
+            || self.updated_after.is_some()
+    }
+}
+
+/// Parse an ISO date (`YYYY-MM-DD`), RFC3339 timestamp, or Unix epoch seconds/milliseconds string.
+pub fn parse_flexible_timestamp(raw: &str) -> Result<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Timestamp string cannot be empty");
+    }
+
+    if let Ok(num) = trimmed.parse::<i64>() {
+        // Auto-convert millisecond timestamps (> year 5138 in seconds) to seconds
+        return if num > 100_000_000_000 {
+            Ok(num / 1000)
+        } else {
+            Ok(num)
+        };
+    }
+
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(dt.timestamp());
+    }
+
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        let ts = date
+            .and_hms_opt(0, 0, 0)
+            .ok_or_else(|| anyhow!("Invalid date time components"))?
+            .and_utc()
+            .timestamp();
+        return Ok(ts);
+    }
+
+    bail!(
+        "Invalid date/timestamp '{trimmed}': expected 'YYYY-MM-DD', RFC3339, or Unix timestamp"
+    )
+}
+
+pub(crate) fn note_matches_filter(
+    path: &str,
+    note_tags: &[String],
+    updated_at: i64,
+    filter: &SearchFilter,
+) -> bool {
+    if let Some(min_ts) = filter.updated_after {
+        if updated_at < min_ts {
+            return false;
+        }
+    }
+
+    if let Some(raw_folder) = &filter.folder {
+        let clean_folder = normalize_rel_path_input(raw_folder)
+            .trim_end_matches('/')
+            .to_lowercase();
+        if !clean_folder.is_empty() {
+            let path_lower = path.to_lowercase();
+            let prefix = format!("{clean_folder}/");
+            if !path_lower.starts_with(&prefix) && path_lower != clean_folder {
+                return false;
+            }
+        }
+    }
+
+    if !filter.tags.is_empty() {
+        for req in &filter.tags {
+            if let Some(norm_req) = crate::parser::normalize_tag(req) {
+                if !note_tags.iter().any(|t| t == &norm_req) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    true
+}
+
 /// Summary statistics from an incremental vault synchronization run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncStats {
@@ -251,7 +339,7 @@ impl KnowledgeDb {
         })
     }
 
-    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+    pub(crate) fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
         self.conn
             .lock()
             .map_err(|_| anyhow!("SQLite connection mutex poisoned"))
@@ -754,7 +842,7 @@ impl KnowledgeDb {
     }
 
     /// Resolve a user-supplied note path (exact path, missing `.md`, case-insensitive, or unique stem).
-    fn resolve_note_path_conn(conn: &Connection, input: &str) -> Result<Option<String>> {
+    pub(crate) fn resolve_note_path_conn(conn: &Connection, input: &str) -> Result<Option<String>> {
         let norm = normalize_rel_path_input(input);
         if norm.is_empty() {
             return Ok(None);
@@ -799,8 +887,19 @@ impl KnowledgeDb {
         Ok(matched)
     }
 
-    /// Phase 1 Tool: `search_notes(query, limit)` — Pure FTS5 lexical search (`bm25`).
+    /// Unfiltered convenience wrapper for FTS5 lexical search (`bm25`).
+    #[allow(dead_code)]
     pub fn search_notes(&self, query: &str, limit: Option<usize>) -> Result<Vec<SearchHit>> {
+        self.search_notes_filtered(query, limit, &SearchFilter::default())
+    }
+
+    /// Scoped FTS5 lexical search with optional `folder`, `tags`, and `updated_after` filters.
+    pub fn search_notes_filtered(
+        &self,
+        query: &str,
+        limit: Option<usize>,
+        filter: &SearchFilter,
+    ) -> Result<Vec<SearchHit>> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return Ok(Vec::new());
@@ -810,14 +909,14 @@ impl KnowledgeDb {
         let conn = self.lock_conn()?;
 
         let cleaned_raw = trimmed.trim_start_matches('#');
-        let hits = match Self::execute_fts_query(&conn, cleaned_raw, effective_limit) {
+        let hits = match Self::execute_fts_query(&conn, cleaned_raw, effective_limit, filter) {
             Ok(hits) => hits,
             Err(_) => {
                 let fallback = sanitize_fts5_query(trimmed);
                 if fallback.is_empty() {
                     return Ok(Vec::new());
                 }
-                Self::execute_fts_query(&conn, &fallback, effective_limit)?
+                Self::execute_fts_query(&conn, &fallback, effective_limit, filter)?
             }
         };
 
@@ -825,7 +924,7 @@ impl KnowledgeDb {
         // fall back to BM25-ranked `OR` matching when strict implicit `AND` returns 0 hits.
         if hits.is_empty() && !has_explicit_fts_operators(trimmed) {
             if let Some(or_query) = sanitize_fts5_or_query(trimmed) {
-                return Self::execute_fts_query(&conn, &or_query, effective_limit);
+                return Self::execute_fts_query(&conn, &or_query, effective_limit, filter);
             }
         }
 
@@ -836,14 +935,22 @@ impl KnowledgeDb {
         conn: &Connection,
         fts_query: &str,
         limit: usize,
+        filter: &SearchFilter,
     ) -> Result<Vec<SearchHit>> {
+        let sql_limit = if filter.is_active() {
+            (limit * 20).clamp(200, 5000)
+        } else {
+            limit
+        };
+
         let mut stmt = conn.prepare(
             r#"
             SELECT
                 n.path,
                 n.title,
                 snippet(notes_fts, 3, '»', '«', '…', 32) AS snippet,
-                n.headings_json
+                n.headings_json,
+                n.updated_at
             FROM notes_fts
             JOIN notes n ON n.rowid = notes_fts.rowid
             WHERE notes_fts MATCH ?1
@@ -852,19 +959,23 @@ impl KnowledgeDb {
             "#,
         )?;
 
-        let rows = stmt.query_map(params![fts_query, limit as i64], |row| {
+        let rows = stmt.query_map(params![fts_query, sql_limit as i64], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
             ))
         })?;
 
         let mut hits = Vec::new();
         for row in rows {
-            let (path, title, snippet, headings_json) = row?;
+            let (path, title, snippet, headings_json, updated_at) = row?;
             let tags = Self::fetch_tags_for_note(conn, &path)?;
+            if !note_matches_filter(&path, &tags, updated_at, filter) {
+                continue;
+            }
             let headings = parse_formatted_headings(&headings_json);
 
             hits.push(SearchHit {
@@ -874,17 +985,33 @@ impl KnowledgeDb {
                 tags,
                 headings,
             });
+
+            if hits.len() >= limit {
+                break;
+            }
         }
 
         Ok(hits)
     }
 
-    /// Phase 2 Tool: `semantic_search(query, limit)` — `sqlite-vec` KNN vector similarity search.
+    /// Unfiltered convenience wrapper for `sqlite-vec` KNN vector similarity search.
+    #[allow(dead_code)]
     pub fn semantic_search(
         &self,
         query: &str,
         limit: Option<usize>,
         embedder: &dyn Embedder,
+    ) -> Result<Vec<SemanticHit>> {
+        self.semantic_search_filtered(query, limit, embedder, &SearchFilter::default())
+    }
+
+    /// Scoped `sqlite-vec` KNN vector similarity search with optional folder/tag/date filters.
+    pub fn semantic_search_filtered(
+        &self,
+        query: &str,
+        limit: Option<usize>,
+        embedder: &dyn Embedder,
+        filter: &SearchFilter,
     ) -> Result<Vec<SemanticHit>> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
@@ -911,8 +1038,12 @@ impl KnowledgeDb {
             }
         }
 
-        // Fetch extra chunk candidates so we can deduplicate to the highest-scoring section per note
-        let fetch_k = (effective_limit * 4).clamp(16, 200);
+        let fetch_k = if filter.is_active() {
+            (effective_limit * 16).clamp(64, 1000)
+        } else {
+            (effective_limit * 4).clamp(16, 200)
+        };
+
         let mut stmt = conn.prepare(
             r#"
             SELECT
@@ -920,7 +1051,8 @@ impl KnowledgeDb {
                 n.title,
                 c.heading,
                 c.chunk_text,
-                v.distance
+                v.distance,
+                n.updated_at
             FROM chunks_vec v
             JOIN note_chunks c ON c.id = v.rowid
             JOIN notes n ON n.path = c.note_path
@@ -936,6 +1068,7 @@ impl KnowledgeDb {
                 r.get::<_, Option<String>>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, f64>(4)?,
+                r.get::<_, i64>(5)?,
             ))
         })?;
 
@@ -943,16 +1076,19 @@ impl KnowledgeDb {
         let mut hits = Vec::with_capacity(effective_limit);
 
         for row in rows {
-            let (path, title, heading, chunk_text, dist) = row?;
-            if !seen_notes.insert(path.clone()) {
+            let (path, title, heading, chunk_text, dist, updated_at) = row?;
+            if seen_notes.contains(&path) {
                 continue;
             }
+            let tags = Self::fetch_tags_for_note(&conn, &path)?;
+            if !note_matches_filter(&path, &tags, updated_at, filter) {
+                continue;
+            }
+            seen_notes.insert(path.clone());
 
-            // Unit L2 vectors satisfy d^2 = 2 * (1 - cos_sim) => cos_sim = 1 - d^2 / 2
             let cos_sim = (1.0 - (dist * dist) / 2.0).clamp(-1.0, 1.0) as f32;
             let similarity = (cos_sim * 10000.0).round() / 10000.0;
             let snippet = truncate_concise_snippet(&chunk_text, 280);
-            let tags = Self::fetch_tags_for_note(&conn, &path)?;
 
             hits.push(SemanticHit {
                 path,
@@ -971,13 +1107,24 @@ impl KnowledgeDb {
         Ok(hits)
     }
 
-    /// Phase 2 Tool: `hybrid_search(query, limit)` — Reciprocal Rank Fusion (FTS5 `bm25` + `sqlite-vec` KNN).
-    /// Degrades gracefully to FTS5-only if `embedder` is `None` or vector index is empty.
+    /// Unfiltered convenience wrapper for Hybrid RRF search.
+    #[allow(dead_code)]
     pub fn hybrid_search(
         &self,
         query: &str,
         limit: Option<usize>,
         embedder: Option<&dyn Embedder>,
+    ) -> Result<Vec<HybridHit>> {
+        self.hybrid_search_filtered(query, limit, embedder, &SearchFilter::default())
+    }
+
+    /// Scoped Hybrid RRF search with optional `folder`, `tags`, and `updated_after` filters.
+    pub fn hybrid_search_filtered(
+        &self,
+        query: &str,
+        limit: Option<usize>,
+        embedder: Option<&dyn Embedder>,
+        filter: &SearchFilter,
     ) -> Result<Vec<HybridHit>> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
@@ -987,12 +1134,15 @@ impl KnowledgeDb {
         let effective_limit = limit.unwrap_or(10).clamp(1, 100);
         let pool_size = (effective_limit * 3).clamp(20, 100);
 
-        let fts_hits = self.search_notes(trimmed, Some(pool_size))?;
+        let fts_hits = self.search_notes_filtered(trimmed, Some(pool_size), filter)?;
         let sem_hits = match embedder {
-            Some(emb) => match self.semantic_search(trimmed, Some(pool_size), emb) {
+            Some(emb) => match self.semantic_search_filtered(trimmed, Some(pool_size), emb, filter)
+            {
                 Ok(hits) => hits,
                 Err(err) => {
-                    tracing::warn!("Semantic leg in hybrid_search failed, falling back to FTS5: {err:#}");
+                    tracing::warn!(
+                        "Semantic leg in hybrid_search failed, falling back to FTS5: {err:#}"
+                    );
                     Vec::new()
                 }
             },
@@ -1249,7 +1399,7 @@ impl KnowledgeDb {
         Ok(tags)
     }
 
-    fn fetch_tags_for_note(conn: &Connection, note_path: &str) -> Result<Vec<String>> {
+    pub(crate) fn fetch_tags_for_note(conn: &Connection, note_path: &str) -> Result<Vec<String>> {
         let mut stmt =
             conn.prepare_cached("SELECT tag FROM tags WHERE note_path = ?1 ORDER BY tag ASC")?;
         let tags = stmt
@@ -1276,7 +1426,7 @@ fn truncate_concise_snippet(text: &str, max_chars: usize) -> String {
     format!("{}…", prefix.trim_end())
 }
 
-fn strip_md_suffix(path: &str) -> &str {
+pub(crate) fn strip_md_suffix(path: &str) -> &str {
     if path.len() > 3 && path[path.len() - 3..].eq_ignore_ascii_case(".md") {
         &path[..path.len() - 3]
     } else {

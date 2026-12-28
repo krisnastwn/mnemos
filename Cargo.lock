@@ -868,6 +868,7 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -1020,11 +1021,13 @@ dependencies = [
 
 [[package]]
 name = "mnemos"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "gray_matter",
+ "jiff",
  "notify",
  "notify-debouncer-mini",
  "regex",

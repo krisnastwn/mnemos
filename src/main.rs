@@ -1,6 +1,7 @@
 mod config;
 mod db;
 mod embed;
+mod graph;
 mod mcp;
 mod parser;
 mod watcher;

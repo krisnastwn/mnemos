@@ -1,27 +1,28 @@
 # Mnemos
 
-**Mnemos** is a lightweight, high-performance, single-binary Rust **Model Context Protocol (MCP)** server that turns any local Obsidian vault into a fast, token-efficient Knowledge Base for Agentic AI — combining **SQLite FTS5**, **`[[wikilink]]` & `#tag` Knowledge Graph**, **`sqlite-vec` Hybrid Vector Search**, **Real-Time File Watching**, and **Safe Agentic Write-Back**.
+**Mnemos** is a lightweight, high-performance, single-binary Rust **Model Context Protocol (MCP)** server that turns any local Obsidian vault into an **S-Tier Second Brain & Agentic Memory** — combining **SQLite FTS5**, **`[[wikilink]]` & `#tag` Multi-Hop Knowledge Graph**, **`sqlite-vec` Hybrid Vector Search**, **Dataview-Style Frontmatter Queries**, **Native `obsidian://` MCP Resources**, **Real-Time File Watching**, and **Safe Link-Aware Write-Back**.
 
-## Features
+## Core Capabilities
 
 - **Single-Binary & Zero External Services:** Embedded SQLite (`rusqlite` bundled) + statically compiled **`sqlite-vec`** (`vec0` KNN vector search) + **FTS5** (`bm25` lexical ranking + snippets).
-- **Hybrid Reciprocal Rank Fusion (RRF):** Combines exact FTS5 keyword matches with section-aware `sqlite-vec` semantic similarity via any OpenAI-compatible or local **Ollama** embedding endpoint (gracefully degrades to FTS5-only when no embedding endpoint is configured).
-- **Obsidian Knowledge Graph:** Extracts YAML frontmatter (`tags`, `aliases`, `title`), Markdown heading hierarchies (`#` to `######`), `[[wikilinks]]` (`[[Note]]`, `[[Note|Alias]]`, `[[Note#Heading]]`), and inline `#tags` (ignoring inline and fenced code blocks).
-- **Safe Agentic Write-Back:** Surgical section editing (`append`, `prepend`, `replace`), frontmatter/tag patching, note creation, and Obsidian `.trash/` safe deletion — protected by strict vault path-traversal and symlink guards.
-- **Fast Incremental Sync & Live Watcher:** SHA-256 content hashing skips unchanged `.md` files and embeddings; `notify` + `notify-debouncer-mini` updates FTS5, Graph, and `sqlite-vec` in real time.
-- **Strict `stdio` Hygiene:** All `tracing` diagnostics write exclusively to `stderr` so `stdout` stays 100% clean for MCP JSON-RPC frames.
+- **Scoped Hybrid RRF Search:** Combines FTS5 keyword matches with section-aware `sqlite-vec` semantic similarity using **Reciprocal Rank Fusion** ($k=60$), with optional `folder`, `tags`, and `updated_after` filters. Works with **local Ollama** or any OpenAI-compatible embedding endpoint (and degrades gracefully to FTS5-only when unconfigured).
+- **Dataview-Style Structured Queries (`query_notes`):** Query YAML frontmatter properties (`where_eq`, `where_contains`), tags, folders, and modification timestamps with custom frontmatter sorting (`frontmatter:priority:asc`, `updated_desc`).
+- **Multi-Hop Knowledge Graph & Vault Health:** 1-hop neighbors (`get_neighbors`), multi-hop BFS + shortest connecting path (`traverse_graph`), and vault health audits (`analyze_vault`: folder stats, **orphan notes**, **unresolved/dangling `[[wikilinks]]`**, and **top hub notes**).
+- **Link-Refactoring Write-Back & Episodic Memory:** Surgical heading edits (`update_note_section`), frontmatter/tag patching (`update_frontmatter`), **`move_note` with automatic vault-wide `[[wikilink]]` refactoring** (ignoring code blocks while preserving `#anchors` and `|aliases`), timestamped daily memory logging (`append_daily_note`), and safe `.trash/` deletion (`delete_note`).
+- **Native `obsidian://` MCP Resources:** Exposes `obsidian://vault/overview`, `obsidian://note/{path}` (with top 100 recent notes pre-listed for instant `@mention` UI pickers), and `obsidian://tag/{tag}`.
+- **Strict `stdio` Hygiene:** All `tracing` logs go strictly to `stderr` so `stdout` stays 100% clean for MCP JSON-RPC frames.
 
 ## Build & Test
 
 ```bash
-# Run unit & integration tests (Parser, FTS5, Graph, sqlite-vec RRF, Write-Back guards)
+# Run full unit & integration test suite
 cargo test
 
 # Build optimized single-file release binary
 cargo build --release
 ```
 
-The compiled binary will be located at `./target/release/mnemos`.
+The compiled binary is produced at `./target/release/mnemos`.
 
 ## CLI Usage & Environment Variables
 
@@ -43,7 +44,7 @@ mnemos --vault /path/to/ObsidianVault \
 
 ## MCP Client Configuration
 
-### Option A: Zero-Config Lexical + Graph + Write-Back (No Embedding Server Needed)
+### Option A: Zero-Config Lexical + Graph + Dataview + Write-Back
 
 ```json
 {
@@ -83,24 +84,32 @@ mnemos --vault /path/to/ObsidianVault \
 }
 ```
 
-*(For OpenAI, DeepInfra, or Gemini, set `MNEMOS_EMBED_URL`, `MNEMOS_EMBED_MODEL`, and `MNEMOS_EMBED_API_KEY`.)*
+## Exposed MCP Tools (17 Tools) & MCP Resources
 
-## Exposed MCP Tools (12 Tools)
+### Search & Structured Query (4 Tools)
+1. **`hybrid_search(query, limit?, folder?, tags?, updated_after?)`** — Reciprocal Rank Fusion combining FTS5 `bm25` + `sqlite-vec` KNN.
+2. **`search_notes(query, limit?, folder?, tags?, updated_after?)`** — Fast lexical SQLite FTS5 search with contextual snippets.
+3. **`semantic_search(query, limit?, folder?, tags?, updated_after?)`** — Pure `sqlite-vec` KNN vector similarity across note sections.
+4. **`query_notes(folder?, tags?, where_eq?, where_contains?, updated_after?, updated_before?, sort_by?, limit?)`** — Obsidian Dataview-style frontmatter & metadata query.
 
-### Phase 1: FTS5 Search, Outlines, Section Reading & Knowledge Graph
-1. **`search_notes(query, limit?)`** — Fast lexical FTS5 search (`bm25`) returning `path`, `title`, `snippet`, `tags`, and `headings`.
-2. **`get_note_outline(path)`** — Returns `title`, `frontmatter`, `tags`, and structured `headings` (`level`, `text`, `line`) without the full body.
-3. **`read_note(path, heading?)`** — Reads only the requested `heading` section (until the next heading of same/higher level), or the full note body if omitted.
-4. **`get_neighbors(path)`** — Returns `outgoing_links` (with resolved vault paths) and incoming `backlinks`.
-5. **`list_tags()`** — Lists all unique normalized tags with note counts, sorted descending.
+### Inspection, Multi-Hop Graph & Vault Gardening (6 Tools)
+5. **`get_note_outline(path)`** — Title, frontmatter, tags, and heading hierarchy without full body text.
+6. **`read_note(path, heading?)`** — Targeted heading section extraction or full note body.
+7. **`get_neighbors(path)`** — 1-hop outgoing `[[wikilinks]]` (with resolved vault paths) and incoming backlinks.
+8. **`traverse_graph(path, target_path?, max_depth?)`** — Multi-hop BFS neighborhood (1–5 hops) + shortest connecting path between two notes.
+9. **`analyze_vault(max_items?)`** — Folder counts, orphan notes, unresolved dangling `[[wikilinks]]` ranked by mention count, and top hub notes.
+10. **`list_tags()`** — All unique normalized tags sorted by note count descending.
 
-### Phase 2: `sqlite-vec` Semantic & Hybrid RRF Search
-6. **`semantic_search(query, limit?)`** — KNN vector similarity across contextualized heading chunks using `sqlite-vec`.
-7. **`hybrid_search(query, limit?)`** — Reciprocal Rank Fusion ($k=60$) combining FTS5 lexical ranking and `sqlite-vec` semantic ranking (gracefully falls back to FTS5 if unconfigured).
+### Safe Write-Back, Backlink Refactoring & Episodic Memory (7 Tools)
+11. **`create_note(path, content, frontmatter?, overwrite?)`** — Creates a new `.md` note with optional YAML frontmatter.
+12. **`append_note(path, content)`** — Appends Markdown text to an existing note.
+13. **`update_note_section(path, heading, content, mode?, create_if_missing?)`** — Surgically `append`, `prepend`, or `replace` a target heading section.
+14. **`update_frontmatter(path, set?, remove?, add_tags?, remove_tags?)`** — Merges/removes YAML frontmatter keys and tags cleanly.
+15. **`move_note(from_path, to_path, update_backlinks?, overwrite?)`** — Moves/renames a note and automatically updates `[[wikilinks]]` across all backlinking notes.
+16. **`append_daily_note(entry, heading?, folder?, date?, tags?, prepend_timestamp?)`** — Logs timestamped episodic agent memories or journal entries into `Daily/YYYY-MM-DD.md`.
+17. **`delete_note(path, move_to_trash?)`** — Safely moves a note to `<vault>/.trash/` by default and cleans all indexes.
 
-### Phase 3: Safe Agentic Vault Write-Back
-8. **`create_note(path, content, frontmatter?, overwrite?)`** — Creates a new `.md` note with optional YAML frontmatter and indexes immediately.
-9. **`append_note(path, content)`** — Appends Markdown content to the end of an existing note.
-10. **`update_note_section(path, heading, content, mode?, create_if_missing?)`** — Surgically `append`, `prepend`, or `replace` a specific heading section without rewriting the whole note.
-11. **`update_frontmatter(path, set?, remove?, add_tags?, remove_tags?)`** — Merges/removes YAML frontmatter keys and tags cleanly without touching the note body.
-12. **`delete_note(path, move_to_trash?)`** — Safely moves a note to `<vault>/.trash/` by default (`move_to_trash: true`) and purges it from FTS5, Graph, and `sqlite-vec`.
+### Native MCP Resources (`obsidian://`)
+- **`obsidian://vault/overview`** — Live JSON health & structure overview of the vault.
+- **`obsidian://note/{path}`** — Direct Markdown read of any vault note (100 most recent notes pre-populated in `resources/list`).
+- **`obsidian://tag/{tag}`** — Lists all notes carrying `#tag`.

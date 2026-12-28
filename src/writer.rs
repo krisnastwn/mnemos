@@ -8,9 +8,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::config::AppConfig;
-use crate::db::KnowledgeDb;
+use crate::db::{KnowledgeDb, strip_md_suffix};
 use crate::embed::Embedder;
-use crate::parser::{find_section_line_range, normalize_tag, split_frontmatter_detailed};
+use crate::parser::{
+    find_section_line_range, is_code_fence_toggle, normalize_tag, normalize_wikilink_target,
+    split_frontmatter_detailed,
+};
 
 /// Section edit operation mode for `update_note_section`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,7 +37,7 @@ impl SectionEditMode {
     }
 }
 
-/// Concise write-back status returned by Phase 3 MCP tools.
+/// Concise write-back status returned by Phase 3/4 MCP tools.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WriteNoteResult {
     pub path: String,
@@ -42,6 +45,15 @@ pub struct WriteNoteResult {
     pub bytes_written: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trashed_to: Option<String>,
+}
+
+/// Result returned by `move_note` including backlink refactoring details.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MoveNoteResult {
+    pub from_path: String,
+    pub to_path: String,
+    pub backlinks_updated: usize,
+    pub updated_files: Vec<String>,
 }
 
 /// Resolve an existing note path in the vault (via DB resolution first, then safe direct path check).
@@ -483,6 +495,441 @@ pub fn delete_vault_note(
     })
 }
 
+/// Phase 4 Feature #3: Move or rename a note inside the vault and automatically refactor
+/// incoming `[[wikilinks]]` across all backlinking notes (preserving `#heading` anchors and `|aliases`,
+/// while ignoring inline and fenced code blocks).
+pub fn move_vault_note(
+    config: &AppConfig,
+    db: &KnowledgeDb,
+    embedder: Option<&Arc<dyn Embedder>>,
+    from_input: &str,
+    to_input: &str,
+    update_backlinks: bool,
+    overwrite: bool,
+) -> Result<MoveNoteResult> {
+    let (from_rel, from_abs) = resolve_existing_note(config, db, from_input)?;
+    let (to_rel, to_abs) = config.resolve_safe_write_md_path(to_input)?;
+
+    if from_rel == to_rel {
+        return Ok(MoveNoteResult {
+            from_path: from_rel,
+            to_path: to_rel,
+            backlinks_updated: 0,
+            updated_files: Vec::new(),
+        });
+    }
+
+    if to_abs.exists() && !overwrite {
+        bail!(
+            "Destination note '{to_rel}' already exists. Pass `overwrite: true` to replace it."
+        );
+    }
+
+    // Snapshot incoming backlink source paths before moving/deleting `from_rel`
+    let backlink_sources: Vec<String> = if update_backlinks {
+        db.get_neighbors(&from_rel)?
+            .map(|n| {
+                let mut srcs: Vec<String> =
+                    n.backlinks.into_iter().map(|b| b.source_path).collect();
+                srcs.sort();
+                srcs.dedup();
+                srcs
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let raw_note = fs::read_to_string(&from_abs)
+        .with_context(|| format!("Failed to read source note '{from_rel}'"))?;
+
+    if let Some(parent) = to_abs.parent() {
+        if !parent.exists() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "Failed to create destination folder: {}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+
+    fs::rename(&from_abs, &to_abs)
+        .or_else(|_| {
+            fs::write(&to_abs, raw_note.as_bytes())?;
+            fs::remove_file(&from_abs)
+        })
+        .with_context(|| format!("Failed moving '{from_rel}' to '{to_rel}'"))?;
+
+    db.delete_note(&from_rel)?;
+    db.upsert_if_changed(&to_rel, &raw_note)?;
+    if let Some(emb) = embedder {
+        if let Err(err) = db.embed_single_note(&to_rel, emb.as_ref()) {
+            tracing::warn!(path = %to_rel, "Vector re-embedding after move failed: {err:#}");
+        }
+    }
+
+    let mut updated_files = Vec::new();
+    let mut total_rewritten = 0usize;
+
+    if update_backlinks && !backlink_sources.is_empty() {
+        let new_no_ext = strip_md_suffix(&to_rel);
+        let new_stem = Path::new(&to_rel)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(new_no_ext);
+        let stem_ambiguous = db.count_notes_with_stem(new_stem)? > 1;
+
+        for src_rel in backlink_sources {
+            if src_rel == from_rel || src_rel == to_rel {
+                continue;
+            }
+            let Ok((safe_src_rel, src_abs)) = config.resolve_safe_write_md_path(&src_rel) else {
+                continue;
+            };
+            if !src_abs.is_file() {
+                continue;
+            }
+            let Ok(src_raw) = fs::read_to_string(&src_abs) else {
+                continue;
+            };
+
+            let (rewritten_raw, count) = rewrite_markdown_wikilinks(
+                &src_raw,
+                &from_rel,
+                new_no_ext,
+                new_stem,
+                stem_ambiguous,
+            );
+
+            if count > 0 {
+                persist_and_index(db, embedder, &safe_src_rel, &src_abs, &rewritten_raw)?;
+                total_rewritten += count;
+                updated_files.push(safe_src_rel);
+            }
+        }
+    }
+
+    Ok(MoveNoteResult {
+        from_path: from_rel,
+        to_path: to_rel,
+        backlinks_updated: total_rewritten,
+        updated_files,
+    })
+}
+
+/// Rewrite wikilinks targeting `old_rel` inside `raw_markdown`, skipping YAML frontmatter,
+/// fenced code blocks, and inline backtick code spans.
+fn rewrite_markdown_wikilinks(
+    raw_markdown: &str,
+    old_rel: &str,
+    new_no_ext: &str,
+    new_stem: &str,
+    new_stem_ambiguous: bool,
+) -> (String, usize) {
+    let old_no_ext_lower = strip_md_suffix(old_rel).to_lowercase();
+    let old_stem_lower = Path::new(old_rel)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&old_no_ext_lower)
+        .to_lowercase();
+
+    let norm = raw_markdown.replace("\r\n", "\n");
+    let lines: Vec<&str> = norm.lines().collect();
+
+    // Determine end of leading YAML frontmatter so we don't touch YAML strings
+    let fm_end_line = if lines.first().is_some_and(|l| l.trim_end() == "---") {
+        lines
+            .iter()
+            .skip(1)
+            .position(|l| {
+                let t = l.trim_end();
+                t == "---" || t == "..."
+            })
+            .map(|pos| pos + 2)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
+    let mut active_fence: Option<(char, usize)> = None;
+    let mut total_replaced = 0usize;
+
+    for (idx, &line) in lines.iter().enumerate() {
+        if idx < fm_end_line {
+            out_lines.push(line.to_string());
+            continue;
+        }
+        if is_code_fence_toggle(line, &mut active_fence) || active_fence.is_some() {
+            out_lines.push(line.to_string());
+            continue;
+        }
+
+        let (rewritten_line, line_count) = rewrite_line_wikilinks(
+            line,
+            &old_no_ext_lower,
+            &old_stem_lower,
+            new_no_ext,
+            new_stem,
+            new_stem_ambiguous,
+        );
+        total_replaced += line_count;
+        out_lines.push(rewritten_line);
+    }
+
+    let mut joined = out_lines.join("\n");
+    if norm.ends_with('\n') {
+        joined.push('\n');
+    }
+    (joined, total_replaced)
+}
+
+fn rewrite_line_wikilinks(
+    line: &str,
+    old_no_ext_lower: &str,
+    old_stem_lower: &str,
+    new_no_ext: &str,
+    new_stem: &str,
+    new_stem_ambiguous: bool,
+) -> (String, usize) {
+    if !line.contains("[[") {
+        return (line.to_string(), 0);
+    }
+
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len() + 16);
+    let mut i = 0usize;
+    let mut replaced = 0usize;
+
+    while i < bytes.len() {
+        // 1. Preserve inline backtick code spans (`...` or ``...``) untouched
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let tick_len = i - start;
+            let mut found_close = false;
+            while i < bytes.len() {
+                if bytes[i] == b'`' {
+                    let c_start = i;
+                    while i < bytes.len() && bytes[i] == b'`' {
+                        i += 1;
+                    }
+                    if i - c_start == tick_len {
+                        found_close = true;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            let end = if found_close { i } else { bytes.len() };
+            out.push_str(&line[start..end]);
+            i = end;
+            continue;
+        }
+
+        // 2. Inspect `[[...]]` wikilink
+        if i + 1 < bytes.len() && bytes[i] == b'[' && bytes[i + 1] == b'[' {
+            if let Some(rel_close) = line[i + 2..].find("]]") {
+                let inner = &line[i + 2..i + 2 + rel_close];
+                if !inner.contains('[') && !inner.contains(']') {
+                    if let Some(rewritten_inner) = maybe_rewrite_wikilink_inner(
+                        inner,
+                        old_no_ext_lower,
+                        old_stem_lower,
+                        new_no_ext,
+                        new_stem,
+                        new_stem_ambiguous,
+                    ) {
+                        out.push_str("[[");
+                        out.push_str(&rewritten_inner);
+                        out.push_str("]]");
+                        replaced += 1;
+                        i = i + 2 + rel_close + 2;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Advance by one UTF-8 char
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    (out, replaced)
+}
+
+fn maybe_rewrite_wikilink_inner(
+    inner: &str,
+    old_no_ext_lower: &str,
+    old_stem_lower: &str,
+    new_no_ext: &str,
+    new_stem: &str,
+    new_stem_ambiguous: bool,
+) -> Option<String> {
+    let norm_target = normalize_wikilink_target(inner)?;
+    let target_lower = norm_target.to_lowercase();
+
+    let matches_old = target_lower == old_no_ext_lower
+        || (!target_lower.contains('/') && target_lower == old_stem_lower)
+        || (target_lower.contains('/')
+            && old_no_ext_lower.ends_with(&format!("/{target_lower}")));
+
+    if !matches_old {
+        return None;
+    }
+
+    // Split `inner` at the earliest anchor/alias delimiter (`#`, `^`, `\|`, or `|`)
+    let mut split_idx = inner.len();
+    for (idx, ch) in inner.char_indices() {
+        if ch == '#' || ch == '^' {
+            split_idx = idx;
+            break;
+        }
+        if ch == '|' {
+            // Keep escaped backslash `\|` attached to the suffix
+            if idx > 0 && inner.as_bytes()[idx - 1] == b'\\' {
+                split_idx = idx - 1;
+            } else {
+                split_idx = idx;
+            }
+            break;
+        }
+    }
+
+    let suffix = &inner[split_idx..];
+    let replacement_target = if norm_target.contains('/') || new_stem_ambiguous {
+        new_no_ext
+    } else {
+        new_stem
+    };
+
+    Some(format!("{replacement_target}{suffix}"))
+}
+
+/// Phase 4 Feature #6: Append an episodic memory or timestamped log entry to today's
+/// (or a specified date's) Daily Note, creating the note and target section automatically if missing.
+#[allow(clippy::too_many_arguments)]
+pub fn append_daily_note(
+    config: &AppConfig,
+    db: &KnowledgeDb,
+    embedder: Option<&Arc<dyn Embedder>>,
+    entry: &str,
+    heading: Option<&str>,
+    folder: Option<&str>,
+    date: Option<&str>,
+    extra_tags: Option<Vec<String>>,
+    prepend_timestamp: bool,
+) -> Result<WriteNoteResult> {
+    let now = jiff::ZonedDateTime::now();
+    let date_str = match date.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(d) => {
+            chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").with_context(|| {
+                format!("Invalid daily note date '{d}': expected 'YYYY-MM-DD'")
+            })?;
+            d.to_string()
+        }
+        None => now.strftime("%Y-%m-%d").to_string(),
+    };
+
+    let folder_str = folder
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Daily")
+        .trim_matches('/');
+
+    let target_rel = if folder_str.is_empty() || folder_str == "." {
+        format!("{date_str}.md")
+    } else {
+        format!("{folder_str}/{date_str}.md")
+    };
+
+    let (clean_rel, abs_path) = config.resolve_safe_write_md_path(&target_rel)?;
+
+    // Format entry with optional `[HH:MM]` timestamp prefix
+    let trimmed_entry = entry.trim();
+    if trimmed_entry.is_empty() {
+        bail!("Daily note entry content cannot be empty");
+    }
+
+    let formatted_entry = if prepend_timestamp {
+        let hm = now.strftime("%H:%M").to_string();
+        if trimmed_entry.contains('\n') {
+            format!("- **[{hm}]**\n  {}", trimmed_entry.replace('\n', "\n  "))
+        } else {
+            let stripped = trimmed_entry.strip_prefix("- ").unwrap_or(trimmed_entry);
+            format!("- **[{hm}]** {stripped}")
+        }
+    } else {
+        trimmed_entry.to_string()
+    };
+
+    // Ensure the daily note exists (auto-initialize with clean YAML frontmatter & H1 if missing)
+    if !abs_path.exists() {
+        let mut tags = vec!["daily".to_string()];
+        if let Some(extra) = &extra_tags {
+            for raw_t in extra {
+                if let Some(norm) = normalize_tag(raw_t) {
+                    if !tags.contains(&norm) {
+                        tags.push(norm);
+                    }
+                }
+            }
+        }
+
+        let mut fm = Map::new();
+        fm.insert("title".to_string(), Value::String(date_str.clone()));
+        fm.insert("date".to_string(), Value::String(date_str.clone()));
+        fm.insert(
+            "tags".to_string(),
+            Value::Array(tags.into_iter().map(Value::String).collect()),
+        );
+
+        let initial_body = format!("# {date_str}\n");
+        create_note(
+            config,
+            db,
+            embedder,
+            &clean_rel,
+            &initial_body,
+            Some(fm),
+            false,
+        )?;
+    } else if let Some(extra) = extra_tags {
+        if !extra.is_empty() {
+            update_frontmatter(
+                config,
+                db,
+                embedder,
+                &clean_rel,
+                None,
+                None,
+                Some(extra),
+                None,
+            )?;
+        }
+    }
+
+    match heading.map(str::trim).filter(|h| !h.is_empty()) {
+        Some(target_heading) => update_note_section(
+            config,
+            db,
+            embedder,
+            &clean_rel,
+            target_heading,
+            &formatted_entry,
+            SectionEditMode::Append,
+            true,
+        ),
+        None => append_note(config, db, embedder, &clean_rel, &formatted_entry),
+    }
+}
+
 fn extract_existing_fm_tag_list(map: &Map<String, Value>) -> Vec<String> {
     let mut out = Vec::new();
     for key in ["tags", "tag"] {
@@ -762,6 +1209,92 @@ mod tests {
         assert!(cfg.vault_dir.join(".trash/Projects/Mnemos.md").is_file());
         assert!(db.get_note_outline("Projects/Mnemos.md")?.is_none());
         assert!(db.search_notes("Mnemos", None)?.is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_phase4_move_note_backlink_refactoring_and_daily_memory() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let cfg = AppConfig::new(tmp.path().to_path_buf(), None)?;
+        let db = KnowledgeDb::open(&cfg.db_path)?;
+        let embedder: Arc<dyn Embedder> = Arc::new(MockEmbedder);
+
+        create_note(
+            &cfg,
+            &db,
+            Some(&embedder),
+            "Inbox/Draft Spec.md",
+            "# Draft Spec\n\n## Goals\n\nToken efficiency.",
+            None,
+            false,
+        )?;
+
+        let referrer_body = r#"# Index
+
+Plain link: [[Draft Spec]]
+Path + anchor + alias: [[Inbox/Draft Spec#Goals|Spec Goals]]
+Table pipe: [[Draft Spec\|Escaped Alias]]
+Inline code ignored: `[[Draft Spec]]`
+
+```markdown
+[[Draft Spec]]
+```
+"#;
+        create_note(
+            &cfg,
+            &db,
+            Some(&embedder),
+            "Notes/Index.md",
+            referrer_body,
+            None,
+            false,
+        )?;
+
+        // Move `Inbox/Draft Spec.md` -> `Architecture/Final Spec.md` with auto-backlink refactoring
+        let moved = move_vault_note(
+            &cfg,
+            &db,
+            Some(&embedder),
+            "Inbox/Draft Spec.md",
+            "Architecture/Final Spec.md",
+            true,
+            false,
+        )?;
+        assert_eq!(moved.from_path, "Inbox/Draft Spec.md");
+        assert_eq!(moved.to_path, "Architecture/Final Spec.md");
+        assert_eq!(moved.backlinks_updated, 3);
+        assert_eq!(moved.updated_files, vec!["Notes/Index.md"]);
+
+        let updated_index = db.read_note("Notes/Index.md", None)?.unwrap().content;
+        assert!(updated_index.contains("Plain link: [[Final Spec]]"));
+        assert!(updated_index.contains("Path + anchor + alias: [[Architecture/Final Spec#Goals|Spec Goals]]"));
+        assert!(updated_index.contains("Table pipe: [[Final Spec\\|Escaped Alias]]"));
+        assert!(updated_index.contains("Inline code ignored: `[[Draft Spec]]`"));
+        assert!(updated_index.contains("```markdown\n[[Draft Spec]]\n```"));
+
+        // Verify graph backlinks now resolve cleanly to `Architecture/Final Spec.md`!
+        let neighbors = db.get_neighbors("Architecture/Final Spec.md")?.unwrap();
+        assert_eq!(neighbors.backlinks.len(), 3);
+
+        // Daily note episodic memory logger
+        let daily = append_daily_note(
+            &cfg,
+            &db,
+            Some(&embedder),
+            "Decided to use RRF k=60 for hybrid FTS5 + sqlite-vec fusion.",
+            Some("Agent Memory"),
+            Some("Daily"),
+            Some("2026-12-28"),
+            Some(vec!["memory".to_string()]),
+            true,
+        )?;
+        assert_eq!(daily.path, "Daily/2026-12-28.md");
+
+        let daily_sec = db
+            .read_note("Daily/2026-12-28.md", Some("Agent Memory"))?
+            .expect("Agent Memory section created");
+        assert!(daily_sec.content.contains("Decided to use RRF k=60"));
 
         Ok(())
     }
