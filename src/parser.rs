@@ -41,6 +41,15 @@ static TASK_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
 static TASK_DUE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"📅\s*(\d{4}-\d{2}-\d{2})").expect("valid due regex"));
 
+static TASK_SCHEDULED_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"⏳\s*(\d{4}-\d{2}-\d{2})").expect("valid scheduled regex"));
+
+static TASK_START_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"🛫\s*(\d{4}-\d{2}-\d{2})").expect("valid start regex"));
+
+static TASK_DONE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"✅\s*(\d{4}-\d{2}-\d{2})").expect("valid done regex"));
+
 /// Map Obsidian Tasks-plugin priority emoji to a name.
 fn detect_task_priority(text: &str) -> Option<String> {
     [
@@ -53,6 +62,43 @@ fn detect_task_priority(text: &str) -> Option<String> {
     .iter()
     .find(|(emoji, _)| text.contains(emoji))
     .map(|(_, name)| (*name).to_string())
+}
+
+/// Extract Obsidian Tasks-plugin recurrence rule (`🔁 every week`, `🔁 every 2 days when done`, etc.).
+fn extract_task_recurrence(text: &str) -> Option<String> {
+    let (_, after) = text.split_once('🔁')?;
+    let trimmed = after.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    const STOP_EMOJIS: &[&str] = &[
+        "📅", "⏳", "🛫", "➕", "✅", "❌", "🔺", "⏫", "🔼", "🔽", "⏬", "🆔", "⛔", "🏁",
+    ];
+
+    let mut end = trimmed.len();
+    for emoji in STOP_EMOJIS {
+        if let Some(pos) = trimmed.find(emoji) {
+            if pos < end {
+                end = pos;
+            }
+        }
+    }
+
+    // Also stop before an inline `#tag` preceded by whitespace
+    let slice = &trimmed[..end];
+    if let Some(pos) = slice.find(" #") {
+        end = pos;
+    } else if slice.starts_with('#') {
+        end = 0;
+    }
+
+    let rule = trimmed[..end].trim();
+    if rule.is_empty() {
+        None
+    } else {
+        Some(rule.to_string())
+    }
 }
 
 /// Structured Markdown heading metadata.
@@ -86,6 +132,18 @@ pub struct ParsedTask {
     /// `highest` | `high` | `medium` | `low` | `lowest` (from 🔺⏫🔼🔽⏬).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub priority: Option<String>,
+    /// Recurrence rule (`🔁 every week`, Obsidian Tasks plugin format).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recurrence: Option<String>,
+    /// Scheduled date (`⏳ YYYY-MM-DD`, Obsidian Tasks plugin format).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduled: Option<String>,
+    /// Start date (`🛫 YYYY-MM-DD`, Obsidian Tasks plugin format).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_date: Option<String>,
+    /// Completion date (`✅ YYYY-MM-DD`, Obsidian Tasks plugin format).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub done_date: Option<String>,
 }
 
 /// Complete parsed representation of a single Obsidian Markdown note.
@@ -191,6 +249,16 @@ pub fn parse_note(rel_path: &str, raw: &str) -> ParsedNote {
                 heading: current_heading.clone(),
                 due: TASK_DUE_RE.captures(&raw_task_text).map(|c| c[1].to_string()),
                 priority: detect_task_priority(&raw_task_text),
+                recurrence: extract_task_recurrence(&raw_task_text),
+                scheduled: TASK_SCHEDULED_RE
+                    .captures(&raw_task_text)
+                    .map(|c| c[1].to_string()),
+                start_date: TASK_START_RE
+                    .captures(&raw_task_text)
+                    .map(|c| c[1].to_string()),
+                done_date: TASK_DONE_RE
+                    .captures(&raw_task_text)
+                    .map(|c| c[1].to_string()),
             });
         }
 
@@ -727,15 +795,33 @@ Benchmarks and latency numbers.
     }
 
     #[test]
-    fn test_task_plugin_due_and_priority() {
+    fn test_task_plugin_due_priority_and_recurrence() {
         let parsed = parse_note(
             "t.md",
-            "- [ ] Ship ⏫ 📅 2026-12-31\n- [ ] Plain\n- [ ] Later 🔽\n",
+            "- [ ] Ship ⏫ 🔁 every week on Friday ⏳ 2026-12-29 🛫 2026-12-28 📅 2026-12-31 #ops\n\
+             - [x] Daily backup 🔁 every day when done ✅ 2026-12-28\n\
+             - [ ] Plain\n\
+             - [ ] Later 🔽\n",
         );
         assert_eq!(parsed.tasks[0].due.as_deref(), Some("2026-12-31"));
         assert_eq!(parsed.tasks[0].priority.as_deref(), Some("high"));
-        assert_eq!(parsed.tasks[1].due, None);
-        assert_eq!(parsed.tasks[2].priority.as_deref(), Some("low"));
+        assert_eq!(
+            parsed.tasks[0].recurrence.as_deref(),
+            Some("every week on Friday")
+        );
+        assert_eq!(parsed.tasks[0].scheduled.as_deref(), Some("2026-12-29"));
+        assert_eq!(parsed.tasks[0].start_date.as_deref(), Some("2026-12-28"));
+        assert_eq!(parsed.tasks[0].done_date, None);
+
+        assert_eq!(
+            parsed.tasks[1].recurrence.as_deref(),
+            Some("every day when done")
+        );
+        assert_eq!(parsed.tasks[1].done_date.as_deref(), Some("2026-12-28"));
+
+        assert_eq!(parsed.tasks[2].due, None);
+        assert_eq!(parsed.tasks[2].recurrence, None);
+        assert_eq!(parsed.tasks[3].priority.as_deref(), Some("low"));
     }
 
     #[test]

@@ -112,6 +112,8 @@ pub struct QueryTasksParams {
     pub due_before: Option<String>,
     /// `highest|high|medium|low|lowest` (from 🔺⏫🔼🔽⏬).
     pub priority: Option<String>,
+    /// Filter by recurrence: `true` for recurring tasks (`🔁 ...`), `false` for non-recurring.
+    pub recurring: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -238,6 +240,26 @@ pub struct DeleteNoteParams {
     pub path: String,
     /// Move the note safely into Obsidian's `<vault>/.trash/` folder instead of permanent deletion (default: `true`).
     pub move_to_trash: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SearchAttachmentsParams {
+    /// Full-text search query over extracted PDF attachment text and titles.
+    pub query: String,
+    /// Optional vault subfolder scope (e.g. `"Attachments"` or `"Papers"`).
+    pub folder: Option<String>,
+    /// Maximum results to return (default 10, max 100).
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReadAttachmentParams {
+    /// Vault-relative path or unique filename of the indexed PDF attachment (e.g. `"Attachments/paper.pdf"`).
+    pub path: String,
+    /// Optional character offset for pagination (default 0).
+    pub offset: Option<usize>,
+    /// Maximum characters to return (default 8000, max 100000).
+    pub max_chars: Option<usize>,
 }
 
 /// Mnemos MCP Server exposing 17 Knowledge Base tools + native `obsidian://` MCP Resources.
@@ -846,6 +868,7 @@ impl MnemosServer {
             limit: params.limit,
             due_before: params.due_before,
             priority: params.priority,
+            recurring: params.recurring,
         };
         let db = self.db.clone();
         let rows = tokio::task::spawn_blocking(move || db.query_tasks(&q))
@@ -924,6 +947,62 @@ impl MnemosServer {
         .map_err(internal_join_err)?
         .map_err(internal_db_err)?;
         serde_json::to_string(&pack).map_err(internal_json_err)
+    }
+
+    #[tool(
+        name = "search_attachments",
+        description = "Full-text search inside indexed PDF attachments in the vault via SQLite FTS5. Returns concise snippets, page counts, and paths without dumping full PDF text.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn search_attachments_tool(
+        &self,
+        Parameters(params): Parameters<SearchAttachmentsParams>,
+    ) -> Result<String, McpError> {
+        let db = self.db.clone();
+        let hits = tokio::task::spawn_blocking(move || {
+            db.search_attachments(&params.query, params.folder.as_deref(), params.limit)
+        })
+        .await
+        .map_err(internal_join_err)?
+        .map_err(internal_db_err)?;
+        serde_json::to_string(&hits).map_err(internal_json_err)
+    }
+
+    #[tool(
+        name = "read_attachment",
+        description = "Read extracted text from an indexed PDF attachment with token-safe pagination (`offset` and `max_chars`).",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn read_attachment_tool(
+        &self,
+        Parameters(params): Parameters<ReadAttachmentParams>,
+    ) -> Result<String, McpError> {
+        let db = self.db.clone();
+        let path_for_err = params.path.clone();
+        let doc = tokio::task::spawn_blocking(move || {
+            db.read_attachment(&params.path, params.offset, params.max_chars)
+        })
+        .await
+        .map_err(internal_join_err)?
+        .map_err(internal_db_err)?;
+
+        match doc {
+            Some(content) => serde_json::to_string(&content).map_err(internal_json_err),
+            None => Err(McpError::invalid_params(
+                format!("Attachment not found in index: '{path_for_err}'"),
+                None,
+            )),
+        }
     }
 }
 

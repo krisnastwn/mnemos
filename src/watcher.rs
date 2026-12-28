@@ -161,6 +161,23 @@ fn process_changed_paths(
             } else if !abs_path.exists() && db.delete_note(&rel_md)? {
                 tracing::debug!(path = %rel_md, "Removed deleted note from index");
             }
+        } else if let Some(rel_pdf) = config.vault_rel_pdf_path(&abs_path) {
+            if abs_path.is_file() {
+                match fs::read(&abs_path) {
+                    Ok(bytes) => match db.upsert_pdf_if_changed(&rel_pdf, &bytes) {
+                        Ok(true) => tracing::debug!(path = %rel_pdf, "Re-indexed modified PDF"),
+                        Ok(false) => {}
+                        Err(err) => {
+                            tracing::warn!(path = %rel_pdf, "Failed indexing modified PDF: {err:#}");
+                        }
+                    },
+                    Err(err) => {
+                        tracing::warn!(path = %rel_pdf, "Failed reading modified PDF: {err}");
+                    }
+                }
+            } else if !abs_path.exists() && db.delete_attachment(&rel_pdf)? {
+                tracing::debug!(path = %rel_pdf, "Removed deleted PDF from index");
+            }
         } else if let Ok(rel) = abs_path.strip_prefix(&config.vault_dir) {
             if !rel.as_os_str().is_empty()
                 && !has_ignored_component(rel)

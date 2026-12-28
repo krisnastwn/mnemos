@@ -10,13 +10,17 @@
 - **Multi-Hop Knowledge Graph & Vault Health:** 1-hop neighbors (`get_neighbors`), multi-hop BFS + shortest connecting path (`traverse_graph`), and vault health audits (`analyze_vault`: folder stats, **orphan notes**, **unresolved/dangling `[[wikilinks]]`**, and **top hub notes**).
 - **Link-Refactoring Write-Back & Episodic Memory:** Surgical heading edits (`update_note_section`), frontmatter/tag patching (`update_frontmatter`), **`move_note` with automatic vault-wide `[[wikilink]]` refactoring** (ignoring code blocks while preserving `#anchors` and `|aliases`), timestamped daily memory logging (`append_daily_note`), and safe `.trash/` deletion (`delete_note`).
 - **Native `obsidian://` MCP Resources:** Exposes `obsidian://vault/overview`, `obsidian://note/{path}` (with top 100 recent notes pre-listed for instant `@mention` UI pickers), and `obsidian://tag/{tag}`.
-- **Tasks, Aliases & Transclusion (v1.0):** `query_tasks` / `toggle_task` over Markdown checkboxes, frontmatter `aliases` resolved across the whole graph, `read_note(expand_embeds=true)` for `![[Note#Heading]]`, one-shot `build_context_pack` RAG, and 3 native MCP Prompts (`synthesize-topic`, `vault-gardening`, `weekly-review`).
+- **Tasks, Aliases, PDF Attachments & Transclusion:** `query_tasks` / `toggle_task` with full Obsidian Tasks-plugin metadata (`📅` due, `🔺⏫🔼🔽⏬` priority, `🔁` recurrence, `⏳` scheduled, `🛫` start, `✅` done), incremental **PDF attachment text extraction & FTS5 search** (`search_attachments`, `read_attachment`), frontmatter `aliases` resolved across the whole graph, `read_note(expand_embeds=true)` for `![[Note#Heading]]`, one-shot `build_context_pack` RAG, and 3 native MCP Prompts (`synthesize-topic`, `vault-gardening`, `weekly-review`).
 - **Strict `stdio` Hygiene:** All `tracing` logs go strictly to `stderr` so `stdout` stays 100% clean for MCP JSON-RPC frames.
 
 ## Install
 
 ```bash
-# From source via cargo
+# Homebrew (macOS & Linux)
+brew tap krisnastwn/mnemos https://github.com/krisnastwn/mnemos
+brew install mnemos
+
+# Cargo (from GitHub)
 cargo install --git https://github.com/krisnastwn/mnemos
 
 # Or download a prebuilt binary from GitHub Releases
@@ -42,6 +46,7 @@ mnemos --vault /path/to/Vault            # same as `mnemos serve`
 mnemos doctor --vault /path/to/Vault     # diagnose SQLite/FTS5/sqlite-vec/embedding endpoint
 mnemos stats  --vault /path/to/Vault     # vault health report
 mnemos reindex --vault /path/to/Vault    # full clean rebuild
+mnemos bench --notes 2000 --pdfs 50      # run built-in large-vault benchmark
 ```
 
 ```bash
@@ -115,7 +120,7 @@ mcp_servers:
 
 Claude Desktop / Claude Code use the JSON `mcpServers` format shown above (`claude mcp add mnemos -- /path/to/mnemos --vault /path/to/vault`).
 
-## Exposed MCP Tools (20 Tools) & MCP Resources
+## Exposed MCP Tools (22 Tools) & MCP Resources
 
 ### Search & Structured Query (4 Tools)
 1. **`hybrid_search(query, limit?, folder?, tags?, updated_after?)`** — Reciprocal Rank Fusion combining FTS5 `bm25` + `sqlite-vec` KNN.
@@ -140,12 +145,31 @@ Claude Desktop / Claude Code use the JSON `mcpServers` format shown above (`clau
 16. **`append_daily_note(entry, heading?, folder?, date?, tags?, prepend_timestamp?)`** — Logs timestamped episodic agent memories or journal entries into `Daily/YYYY-MM-DD.md`.
 17. **`delete_note(path, move_to_trash?)`** — Safely moves a note to `<vault>/.trash/` by default and cleans all indexes.
 
-### Tasks & RAG (3 Tools, v1.0)
-18. **`query_tasks(status?, folder?, tag?, note_path?, query?, due_before?, priority?, limit?)`** — Open/completed Markdown checkboxes with file line numbers; understands Tasks-plugin `📅 YYYY-MM-DD` due dates and 🔺⏫🔼🔽⏬ priorities.
+### Tasks, Attachments & RAG (5 Tools)
+18. **`query_tasks(status?, folder?, tag?, note_path?, query?, due_before?, priority?, recurring?, limit?)`** — Open/completed Markdown checkboxes with file line numbers; parses Obsidian Tasks-plugin `📅` due dates, `🔺⏫🔼🔽⏬` priorities, `🔁` recurrence rules, `⏳` scheduled, `🛫` start, and `✅` done dates.
 19. **`toggle_task(path, line? | task_text?, completed?)`** — Flip a single checkbox line and re-index.
 20. **`build_context_pack(query, max_tokens?, folder?, tags?, include_neighbors?)`** — Token-budgeted cited context in one call.
+21. **`search_attachments(query, folder?, limit?)`** — SQLite FTS5 full-text search across indexed `.pdf` attachments with concise snippets and page counts.
+22. **`read_attachment(path, offset?, max_chars?)`** — Token-safe paginated text reader for indexed `.pdf` attachments.
 
 `read_note` also accepts `expand_embeds` (recursive `![[...]]` transclusion, depth 3, cycle-safe).
+
+## Large-Vault Benchmark
+
+Measured locally with `mnemos bench` (`--release`, macOS `x86_64`, single binary, SQLite WAL + FTS5 + `lopdf`):
+
+| Metric | 2,000 Notes + 50 PDFs | 5,000 Notes + 50 PDFs |
+| :--- | ---: | ---: |
+| **Cold full index** | `674.6 ms` (~2,965 notes/sec) | `1,568.1 ms` (~3,189 notes/sec) |
+| **Warm startup (0 changes)** | `71.9 ms` | `178.9 ms` |
+| **Single-note incremental upsert** | `1.27 ms` | `1.53 ms` |
+| **FTS5 `search_notes` (avg / p95)** | `1.26 ms` / `3.27 ms` | `2.51 ms` / `7.22 ms` |
+| **PDF `search_attachments` (avg)** | `0.12 ms` | `0.13 ms` |
+| **`query_tasks` (due + priority + recurrence)** | `4.97 ms` | `12.86 ms` |
+| **`analyze_vault`** | `9.16 ms` | `23.39 ms` |
+| **`traverse_graph` (depth 2)** | `7.83 ms` | `19.15 ms` |
+| **`build_context_pack` (2k tokens + neighbors)** | `21.32 ms` | `50.63 ms` |
+| **SQLite DB size** | `7.82 MB` | `19.11 MB` |
 
 ### Native MCP Prompts
 `synthesize-topic`, `vault-gardening`, `weekly-review`.

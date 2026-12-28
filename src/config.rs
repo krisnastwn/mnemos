@@ -18,6 +18,18 @@ pub enum CliCommand {
     Stats,
     /// Force a full clean re-parse and vector rebuild of the vault.
     Reindex,
+    /// Generate a synthetic large Obsidian vault and benchmark indexing, FTS5, PDF, tasks, and graph latency.
+    Bench {
+        /// Number of Markdown notes to generate (default: 1000).
+        #[arg(long, default_value_t = 1000)]
+        notes: usize,
+        /// Number of multi-page PDF attachments to generate (default: 20).
+        #[arg(long, default_value_t = 20)]
+        pdfs: usize,
+        /// Number of repeated search queries for latency measurement (default: 50).
+        #[arg(long, default_value_t = 50)]
+        queries: usize,
+    },
 }
 
 /// Command-line arguments for `mnemos`.
@@ -128,9 +140,8 @@ impl AppConfig {
         })
     }
 
-    /// Construct directly from paths without embedding (useful in tests).
-    #[cfg(test)]
-    pub fn new(vault_dir: PathBuf, db_path: Option<PathBuf>) -> Result<Self> {
+    /// Construct directly from paths without embedding (useful in tests and benchmarks).
+    pub fn from_paths(vault_dir: PathBuf, db_path: Option<PathBuf>) -> Result<Self> {
         let canon = vault_dir.canonicalize()?;
         let db = db_path.unwrap_or_else(|| canon.join(".mnemos.db"));
         Ok(Self {
@@ -138,6 +149,12 @@ impl AppConfig {
             db_path: db,
             embed: None,
         })
+    }
+
+    /// Construct directly from paths without embedding (useful in tests).
+    #[cfg(test)]
+    pub fn new(vault_dir: PathBuf, db_path: Option<PathBuf>) -> Result<Self> {
+        Self::from_paths(vault_dir, db_path)
     }
 
     /// Convert an absolute filesystem path inside the vault into a normalized
@@ -155,6 +172,24 @@ impl AppConfig {
         };
 
         if !is_markdown_path(&rel_buf) || has_ignored_component(&rel_buf) {
+            return None;
+        }
+
+        rel_path_to_posix(&rel_buf)
+    }
+
+    /// Convert an absolute filesystem path inside the vault into a normalized
+    /// vault-relative POSIX path (`"Attachments/paper.pdf"`).
+    pub fn vault_rel_pdf_path(&self, abs_path: &Path) -> Option<String> {
+        let rel_buf: PathBuf = if let Ok(stripped) = abs_path.strip_prefix(&self.vault_dir) {
+            stripped.to_path_buf()
+        } else if let Ok(canon) = abs_path.canonicalize() {
+            canon.strip_prefix(&self.vault_dir).ok()?.to_path_buf()
+        } else {
+            return None;
+        };
+
+        if !is_pdf_path(&rel_buf) || has_ignored_component(&rel_buf) {
             return None;
         }
 
@@ -275,6 +310,13 @@ pub fn is_markdown_path(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+}
+
+/// Check whether `path` has a `.pdf` extension (case-insensitive).
+pub fn is_pdf_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
 }
 
 /// Convert a relative `Path` into a forward-slash separated UTF-8 string.

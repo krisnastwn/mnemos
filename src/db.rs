@@ -12,15 +12,19 @@ use sqlite_vec::sqlite3_vec_init;
 use walkdir::WalkDir;
 
 use crate::config::{
-    AppConfig, is_ignored_dir_name, is_markdown_path, normalize_rel_path_input, rel_path_to_posix,
+    AppConfig, is_ignored_dir_name, is_markdown_path, is_pdf_path, normalize_rel_path_input,
+    rel_path_to_posix,
 };
 use crate::embed::{Embedder, NoteChunk, chunk_parsed_note, f32_to_vec_bytes};
 use crate::parser::{
-    Heading, ParsedNote, compute_content_hash, extract_section, is_code_fence_toggle, parse_embed_inner,
-    parse_note,
+    Heading, ParsedNote, compute_content_hash, extract_section, is_code_fence_toggle,
+    parse_embed_inner, parse_note,
+};
+use crate::pdf::{
+    MAX_PDF_BYTES, ParsedAttachment, compute_bytes_hash, extract_pdf_attachment,
 };
 
-const CURRENT_SCHEMA_VERSION: &str = "3";
+const CURRENT_SCHEMA_VERSION: &str = "4";
 
 static REGISTER_SQLITE_VEC: Once = Once::new();
 
@@ -133,6 +137,34 @@ pub struct SyncStats {
     pub indexed: usize,
     pub unchanged: usize,
     pub deleted: usize,
+    pub attachments_indexed: usize,
+    pub attachments_unchanged: usize,
+    pub attachments_deleted: usize,
+}
+
+/// Concise FTS5 search hit returned by `search_attachments`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachmentHit {
+    pub path: String,
+    pub title: String,
+    pub file_type: String,
+    pub page_count: usize,
+    pub file_size: u64,
+    pub snippet: String,
+}
+
+/// Paginated extracted text returned by `read_attachment`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachmentContent {
+    pub path: String,
+    pub title: String,
+    pub file_type: String,
+    pub page_count: usize,
+    pub file_size: u64,
+    pub total_chars: usize,
+    pub offset: usize,
+    pub truncated: bool,
+    pub content: String,
 }
 
 /// Summary statistics from an incremental `sqlite-vec` embedding sync run.
@@ -248,6 +280,14 @@ pub struct TaskItem {
     pub due: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub priority: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recurrence: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduled: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub done_date: Option<String>,
 }
 
 /// Filter specification for `query_tasks`.
@@ -255,6 +295,7 @@ pub struct TaskItem {
 pub struct TaskQuery {
     pub due_before: Option<String>,
     pub priority: Option<String>,
+    pub recurring: Option<bool>,
     pub status: Option<String>,
     pub folder: Option<String>,
     pub tag: Option<String>,
@@ -271,6 +312,7 @@ pub struct DbHealthInfo {
     pub journal_mode: String,
     pub schema_version: String,
     pub total_notes: usize,
+    pub total_attachments: usize,
     pub total_aliases: usize,
     pub total_tasks: usize,
     pub open_tasks: usize,
@@ -398,27 +440,47 @@ impl KnowledgeDb {
                 heading TEXT,
                 due TEXT,
                 priority TEXT,
+                recurrence TEXT,
+                scheduled TEXT,
+                start_date TEXT,
+                done_date TEXT,
                 PRIMARY KEY (note_path, line)
             );
 
             CREATE INDEX IF NOT EXISTS idx_tasks_completed ON tasks(completed);
             CREATE INDEX IF NOT EXISTS idx_tasks_note_path ON tasks(note_path);
+
+            CREATE TABLE IF NOT EXISTS attachments (
+                path TEXT PRIMARY KEY,
+                file_type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                page_count INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS attachments_fts USING fts5(
+                path,
+                title,
+                content,
+                tokenize = 'unicode61'
+            );
             "#,
         )
         .context("Failed to initialize SQLite schema, FTS5, tasks, aliases, and chunk tables")?;
 
-        // Add `due` / `priority` columns to tasks tables created by schema v2.
-        let has_due = {
+        // Ensure Tasks-plugin metadata columns exist when upgrading older databases.
+        let task_cols: HashSet<String> = {
             let mut stmt = conn.prepare("PRAGMA table_info(tasks)")?;
-            let names = stmt
-                .query_map([], |r| r.get::<_, String>(1))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            names.iter().any(|n| n == "due")
+            stmt.query_map([], |r| r.get::<_, String>(1))?
+                .collect::<std::result::Result<HashSet<_>, _>>()?
         };
-        if !has_due {
-            conn.execute_batch(
-                "ALTER TABLE tasks ADD COLUMN due TEXT; ALTER TABLE tasks ADD COLUMN priority TEXT;",
-            )?;
+        for col in ["due", "priority", "recurrence", "scheduled", "start_date", "done_date"] {
+            if !task_cols.contains(col) {
+                conn.execute_batch(&format!("ALTER TABLE tasks ADD COLUMN {col} TEXT;"))?;
+            }
         }
 
         // Seamless schema migration: if upgrading an existing v0.x database, invalidate cached
@@ -459,8 +521,11 @@ impl KnowledgeDb {
     /// - Removes deleted notes from SQLite, FTS5, and `sqlite-vec`
     pub fn sync_vault(&self, config: &AppConfig) -> Result<SyncStats> {
         let existing_hashes = self.get_all_hashes()?;
+        let existing_att_hashes = self.get_all_attachment_hashes()?;
         let mut seen_paths = HashSet::new();
+        let mut seen_att_paths = HashSet::new();
         let mut to_upsert: Vec<(String, ParsedNote)> = Vec::new();
+        let mut att_to_upsert: Vec<(String, ParsedAttachment)> = Vec::new();
         let mut stats = SyncStats::default();
 
         let walker = WalkDir::new(&config.vault_dir)
@@ -487,38 +552,83 @@ impl KnowledgeDb {
                 }
             };
 
-            if !entry.file_type().is_file() || !is_markdown_path(entry.path()) {
+            if !entry.file_type().is_file() {
                 continue;
             }
 
-            let Ok(rel_os) = entry.path().strip_prefix(&config.vault_dir) else {
+            let path = entry.path();
+            let is_md = is_markdown_path(path);
+            let is_pdf = !is_md && is_pdf_path(path);
+            if !is_md && !is_pdf {
+                continue;
+            }
+
+            let Ok(rel_os) = path.strip_prefix(&config.vault_dir) else {
                 continue;
             };
             let Some(rel_path) = rel_path_to_posix(rel_os) else {
                 continue;
             };
 
-            let raw = match fs::read_to_string(entry.path()) {
-                Ok(text) => text,
-                Err(err) => {
-                    tracing::warn!("Skipping non-UTF8 or unreadable file {rel_path}: {err}");
+            if is_md {
+                let raw = match fs::read_to_string(path) {
+                    Ok(text) => text,
+                    Err(err) => {
+                        tracing::warn!("Skipping non-UTF8 or unreadable file {rel_path}: {err}");
+                        continue;
+                    }
+                };
+
+                seen_paths.insert(rel_path.clone());
+                let hash = compute_content_hash(&raw);
+
+                if existing_hashes
+                    .get(&rel_path)
+                    .is_some_and(|existing| existing == &hash)
+                {
+                    stats.unchanged += 1;
                     continue;
                 }
-            };
 
-            seen_paths.insert(rel_path.clone());
-            let hash = compute_content_hash(&raw);
+                let parsed = parse_note(&rel_path, &raw);
+                to_upsert.push((rel_path, parsed));
+            } else {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.len() > MAX_PDF_BYTES {
+                        tracing::warn!(
+                            path = %rel_path,
+                            bytes = meta.len(),
+                            "Skipping oversized PDF attachment"
+                        );
+                        continue;
+                    }
+                }
+                let bytes = match fs::read(path) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        tracing::warn!("Skipping unreadable PDF {rel_path}: {err}");
+                        continue;
+                    }
+                };
 
-            if existing_hashes
-                .get(&rel_path)
-                .is_some_and(|existing| existing == &hash)
-            {
-                stats.unchanged += 1;
-                continue;
+                seen_att_paths.insert(rel_path.clone());
+                let hash = compute_bytes_hash(&bytes);
+
+                if existing_att_hashes
+                    .get(&rel_path)
+                    .is_some_and(|existing| existing == &hash)
+                {
+                    stats.attachments_unchanged += 1;
+                    continue;
+                }
+
+                match extract_pdf_attachment(&rel_path, &bytes) {
+                    Ok(parsed) => att_to_upsert.push((rel_path, parsed)),
+                    Err(err) => {
+                        tracing::warn!(path = %rel_path, "Failed extracting PDF text: {err:#}");
+                    }
+                }
             }
-
-            let parsed = parse_note(&rel_path, &raw);
-            to_upsert.push((rel_path, parsed));
         }
 
         let to_delete: Vec<String> = existing_hashes
@@ -527,7 +637,17 @@ impl KnowledgeDb {
             .cloned()
             .collect();
 
-        if to_upsert.is_empty() && to_delete.is_empty() {
+        let att_to_delete: Vec<String> = existing_att_hashes
+            .keys()
+            .filter(|path| !seen_att_paths.contains(*path))
+            .cloned()
+            .collect();
+
+        if to_upsert.is_empty()
+            && to_delete.is_empty()
+            && att_to_upsert.is_empty()
+            && att_to_delete.is_empty()
+        {
             return Ok(stats);
         }
 
@@ -545,8 +665,316 @@ impl KnowledgeDb {
             stats.indexed += 1;
         }
 
+        for path in &att_to_delete {
+            Self::delete_attachment_tx(&tx, path)?;
+            stats.attachments_deleted += 1;
+        }
+
+        for (path, parsed) in &att_to_upsert {
+            Self::upsert_attachment_tx(&tx, path, parsed, now)?;
+            stats.attachments_indexed += 1;
+        }
+
         tx.commit()?;
         Ok(stats)
+    }
+
+    /// Incrementally index or update a single PDF attachment from raw bytes (skips if hash unchanged).
+    pub fn upsert_pdf_if_changed(&self, rel_path: &str, bytes: &[u8]) -> Result<bool> {
+        let new_hash = compute_bytes_hash(bytes);
+        {
+            let conn = self.lock_conn()?;
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT content_hash FROM attachments WHERE path = ?1",
+                    params![rel_path],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if existing.as_deref() == Some(new_hash.as_str()) {
+                return Ok(false);
+            }
+        }
+
+        let parsed = extract_pdf_attachment(rel_path, bytes)?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        Self::upsert_attachment_tx(&tx, rel_path, &parsed, unix_timestamp_secs())?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Delete an indexed attachment and its FTS5 row.
+    pub fn delete_attachment(&self, rel_path: &str) -> Result<bool> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let existed = Self::delete_attachment_tx(&tx, rel_path)?;
+        tx.commit()?;
+        Ok(existed)
+    }
+
+    fn get_all_attachment_hashes(&self) -> Result<HashMap<String, String>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare("SELECT path, content_hash FROM attachments")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (p, h) = row?;
+            map.insert(p, h);
+        }
+        Ok(map)
+    }
+
+    fn upsert_attachment_tx(
+        tx: &Transaction<'_>,
+        rel_path: &str,
+        parsed: &ParsedAttachment,
+        updated_at: i64,
+    ) -> Result<()> {
+        let old_rowid: Option<i64> = tx
+            .query_row(
+                "SELECT rowid FROM attachments WHERE path = ?1",
+                params![rel_path],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(rowid) = old_rowid {
+            tx.execute(
+                "DELETE FROM attachments_fts WHERE rowid = ?1",
+                params![rowid],
+            )?;
+        }
+
+        tx.execute(
+            r#"
+            INSERT INTO attachments (path, file_type, title, page_count, content, content_hash, file_size, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(path) DO UPDATE SET
+                file_type = excluded.file_type,
+                title = excluded.title,
+                page_count = excluded.page_count,
+                content = excluded.content,
+                content_hash = excluded.content_hash,
+                file_size = excluded.file_size,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                rel_path,
+                parsed.file_type,
+                parsed.title,
+                parsed.page_count as i64,
+                parsed.content,
+                parsed.content_hash,
+                parsed.file_size as i64,
+                updated_at,
+            ],
+        )?;
+
+        let rowid: i64 = tx.query_row(
+            "SELECT rowid FROM attachments WHERE path = ?1",
+            params![rel_path],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO attachments_fts (rowid, path, title, content) VALUES (?1, ?2, ?3, ?4)",
+            params![rowid, rel_path, parsed.title, parsed.content],
+        )?;
+        Ok(())
+    }
+
+    fn delete_attachment_tx(tx: &Transaction<'_>, rel_path: &str) -> Result<bool> {
+        let old_rowid: Option<i64> = tx
+            .query_row(
+                "SELECT rowid FROM attachments WHERE path = ?1",
+                params![rel_path],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(rowid) = old_rowid else {
+            return Ok(false);
+        };
+        tx.execute(
+            "DELETE FROM attachments_fts WHERE rowid = ?1",
+            params![rowid],
+        )?;
+        tx.execute("DELETE FROM attachments WHERE path = ?1", params![rel_path])?;
+        Ok(true)
+    }
+
+    /// Full-text search across indexed binary attachments (e.g. PDFs) using FTS5 BM25.
+    pub fn search_attachments(
+        &self,
+        query: &str,
+        folder: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<AttachmentHit>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = limit.unwrap_or(10).clamp(1, 100);
+        let folder_prefix = folder
+            .map(|f| normalize_rel_path_input(f).trim_end_matches('/').to_lowercase())
+            .filter(|f| !f.is_empty());
+
+        let conn = self.lock_conn()?;
+        let fetch_limit = if folder_prefix.is_some() {
+            (limit * 6).clamp(30, 500)
+        } else {
+            limit
+        };
+
+        let mut hits = match self.execute_attachment_fts_query(&conn, trimmed, fetch_limit) {
+            Ok(h) => h,
+            Err(_) => {
+                let safe_q = sanitize_fts5_query(trimmed);
+                if safe_q.is_empty() {
+                    return Ok(Vec::new());
+                }
+                self.execute_attachment_fts_query(&conn, &safe_q, fetch_limit)?
+            }
+        };
+
+        if hits.is_empty() && !has_explicit_fts_operators(trimmed) {
+            if let Some(or_q) = sanitize_fts5_or_query(trimmed) {
+                hits = self
+                    .execute_attachment_fts_query(&conn, &or_q, fetch_limit)
+                    .unwrap_or_default();
+            }
+        }
+
+        if let Some(ref prefix) = folder_prefix {
+            let with_slash = format!("{prefix}/");
+            hits.retain(|h| {
+                let lower = h.path.to_lowercase();
+                lower.starts_with(&with_slash) || &lower == prefix
+            });
+        }
+        hits.truncate(limit);
+        Ok(hits)
+    }
+
+    fn execute_attachment_fts_query(
+        &self,
+        conn: &Connection,
+        fts_query: &str,
+        limit: usize,
+    ) -> Result<Vec<AttachmentHit>> {
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT
+                a.path,
+                a.title,
+                a.file_type,
+                a.page_count,
+                a.file_size,
+                snippet(attachments_fts, 2, '[', ']', '...', 24) AS snippet
+            FROM attachments_fts
+            JOIN attachments a ON a.rowid = attachments_fts.rowid
+            WHERE attachments_fts MATCH ?1
+            ORDER BY bm25(attachments_fts, 0.5, 4.0, 1.0)
+            LIMIT ?2
+            "#,
+        )?;
+
+        let rows = stmt.query_map(params![fts_query, limit as i64], |r| {
+            Ok(AttachmentHit {
+                path: r.get(0)?,
+                title: r.get(1)?,
+                file_type: r.get(2)?,
+                page_count: r.get::<_, i64>(3)? as usize,
+                file_size: r.get::<_, i64>(4)? as u64,
+                snippet: r.get(5)?,
+            })
+        })?;
+
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(row?);
+        }
+        Ok(results)
+    }
+
+    /// Read extracted text of an indexed attachment (e.g. PDF) with token-safe pagination.
+    pub fn read_attachment(
+        &self,
+        path_input: &str,
+        offset: Option<usize>,
+        max_chars: Option<usize>,
+    ) -> Result<Option<AttachmentContent>> {
+        let norm = normalize_rel_path_input(path_input);
+        if norm.is_empty() {
+            return Ok(None);
+        }
+
+        let conn = self.lock_conn()?;
+        let row: Option<(String, String, String, i64, i64, String)> = conn
+            .query_row(
+                "SELECT path, title, file_type, page_count, file_size, content FROM attachments WHERE LOWER(path) = LOWER(?1) LIMIT 1",
+                params![norm],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+
+        let row = match row {
+            Some(r) => Some(r),
+            None => {
+                // Fallback: match by unique filename (e.g. `paper.pdf` or `paper`)
+                let lower = norm.to_lowercase();
+                let suffix = format!("/{lower}");
+                let suffix_pdf = format!("/{lower}.pdf");
+                let with_pdf = format!("{lower}.pdf");
+                let mut stmt = conn.prepare(
+                    "SELECT path, title, file_type, page_count, file_size, content FROM attachments",
+                )?;
+                let mut matches = Vec::new();
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    let p: String = r.get(0)?;
+                    let lp = p.to_lowercase();
+                    if lp == with_pdf || lp.ends_with(&suffix) || lp.ends_with(&suffix_pdf) {
+                        matches.push((
+                            p,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, String>(5)?,
+                        ));
+                    }
+                }
+                if matches.len() == 1 {
+                    matches.into_iter().next()
+                } else {
+                    None
+                }
+            }
+        };
+
+        let Some((path, title, file_type, page_count, file_size, full_content)) = row else {
+            return Ok(None);
+        };
+
+        let chars: Vec<char> = full_content.chars().collect();
+        let total_chars = chars.len();
+        let start = offset.unwrap_or(0).min(total_chars);
+        let limit = max_chars.unwrap_or(8000).clamp(200, 100_000);
+        let end = (start + limit).min(total_chars);
+        let slice: String = chars[start..end].iter().collect();
+
+        Ok(Some(AttachmentContent {
+            path,
+            title,
+            file_type,
+            page_count: page_count as usize,
+            file_size: file_size as u64,
+            total_chars,
+            offset: start,
+            truncated: end < total_chars,
+            content: slice,
+        }))
     }
 
     /// Incrementally index or update a single note from raw Markdown text (skips write if hash unchanged).
@@ -952,7 +1380,7 @@ impl KnowledgeDb {
         tx.execute("DELETE FROM tasks WHERE note_path = ?1", params![rel_path])?;
         if !parsed.tasks.is_empty() {
             let mut task_stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO tasks (note_path, line, completed, text, tags_text, heading, due, priority) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT OR REPLACE INTO tasks (note_path, line, completed, text, tags_text, heading, due, priority, recurrence, scheduled, start_date, done_date) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             )?;
             for task in &parsed.tasks {
                 let task_tags_str = task.tags.join(" ");
@@ -965,6 +1393,10 @@ impl KnowledgeDb {
                     task.heading,
                     task.due,
                     task.priority,
+                    task.recurrence,
+                    task.scheduled,
+                    task.start_date,
+                    task.done_date,
                 ])?;
             }
         }
@@ -1843,7 +2275,8 @@ impl KnowledgeDb {
 
         let mut stmt = conn.prepare(
             r#"
-            SELECT t.note_path, n.title, t.line, t.completed, t.text, t.tags_text, t.heading, t.due, t.priority
+            SELECT t.note_path, n.title, t.line, t.completed, t.text, t.tags_text, t.heading,
+                   t.due, t.priority, t.recurrence, t.scheduled, t.start_date, t.done_date
             FROM tasks t
             JOIN notes n ON n.path = t.note_path
             ORDER BY t.completed ASC, (t.due IS NULL) ASC, t.due ASC, n.updated_at DESC, t.note_path ASC, t.line ASC
@@ -1861,6 +2294,10 @@ impl KnowledgeDb {
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, Option<String>>(7)?,
                 r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<String>>(10)?,
+                r.get::<_, Option<String>>(11)?,
+                r.get::<_, Option<String>>(12)?,
             ))
         })?;
 
@@ -1868,8 +2305,21 @@ impl KnowledgeDb {
         let mut results = Vec::new();
 
         for row in rows {
-            let (note_path, note_title, line, completed, text, tags_text, heading, due, priority) =
-                row?;
+            let (
+                note_path,
+                note_title,
+                line,
+                completed,
+                text,
+                tags_text,
+                heading,
+                due,
+                priority,
+                recurrence,
+                scheduled,
+                start_date,
+                done_date,
+            ) = row?;
 
             if let Some(ref before) = q.due_before {
                 match due.as_deref() {
@@ -1879,6 +2329,11 @@ impl KnowledgeDb {
             }
             if let Some(ref want) = q.priority {
                 if priority.as_deref() != Some(want.trim().to_lowercase().as_str()) {
+                    continue;
+                }
+            }
+            if let Some(want_recurring) = q.recurring {
+                if recurrence.is_some() != want_recurring {
                     continue;
                 }
             }
@@ -1948,6 +2403,10 @@ impl KnowledgeDb {
                 tags: inline_tags,
                 due,
                 priority,
+                recurrence,
+                scheduled,
+                start_date,
+                done_date,
             });
 
             if results.len() >= limit {
@@ -1977,6 +2436,8 @@ impl KnowledgeDb {
                 DELETE FROM note_aliases;
                 DELETE FROM tasks;
                 DELETE FROM notes;
+                DELETE FROM attachments_fts;
+                DELETE FROM attachments;
                 DELETE FROM kb_meta WHERE key IN ('embed_model', 'embed_dim');
                 "#,
             )?;
@@ -2008,6 +2469,9 @@ impl KnowledgeDb {
 
         let total_notes: usize =
             conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get::<_, i64>(0))? as usize;
+        let total_attachments: usize = conn
+            .query_row("SELECT COUNT(*) FROM attachments", [], |r| r.get::<_, i64>(0))?
+            as usize;
         let total_aliases: usize = conn
             .query_row("SELECT COUNT(*) FROM note_aliases", [], |r| r.get::<_, i64>(0))?
             as usize;
@@ -2029,6 +2493,7 @@ impl KnowledgeDb {
             journal_mode,
             schema_version,
             total_notes,
+            total_attachments,
             total_aliases,
             total_tasks,
             open_tasks,
@@ -2318,7 +2783,10 @@ Today we tested [[Phase 1 Vectorless KB|KB Project]] and sqlite-vec planning wit
             SyncStats {
                 indexed: 2,
                 unchanged: 0,
-                deleted: 0
+                deleted: 0,
+                attachments_indexed: 0,
+                attachments_unchanged: 0,
+                attachments_deleted: 0,
             }
         );
 
@@ -2328,7 +2796,10 @@ Today we tested [[Phase 1 Vectorless KB|KB Project]] and sqlite-vec planning wit
             SyncStats {
                 indexed: 0,
                 unchanged: 2,
-                deleted: 0
+                deleted: 0,
+                attachments_indexed: 0,
+                attachments_unchanged: 0,
+                attachments_deleted: 0,
             }
         );
 
@@ -2344,10 +2815,60 @@ Today we tested [[Phase 1 Vectorless KB|KB Project]] and sqlite-vec planning wit
             SyncStats {
                 indexed: 1,
                 unchanged: 0,
-                deleted: 1
+                deleted: 1,
+                attachments_indexed: 0,
+                attachments_unchanged: 0,
+                attachments_deleted: 0,
             }
         );
         assert!(db.get_note_outline("notes/b.md")?.is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_pdf_attachment_sync_search_and_paginated_read() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let vault = tmp.path();
+        fs::create_dir_all(vault.join("Attachments"))?;
+
+        let pdf_bytes = crate::pdf::build_simple_pdf_bytes(
+            "Quarterly Architecture Review",
+            &[
+                "Mnemos indexes PDF attachments using SQLite FTS5 for rapid retrieval.",
+                "Page two explains recurrence rules and vector embeddings.",
+            ],
+        )?;
+        fs::write(vault.join("Attachments/review.pdf"), &pdf_bytes)?;
+
+        let cfg = AppConfig::new(vault.to_path_buf(), None)?;
+        let db = KnowledgeDb::open(&cfg.db_path)?;
+
+        let s1 = db.sync_vault(&cfg)?;
+        assert_eq!(s1.attachments_indexed, 1);
+        assert_eq!(s1.attachments_unchanged, 0);
+
+        let s2 = db.sync_vault(&cfg)?;
+        assert_eq!(s2.attachments_indexed, 0);
+        assert_eq!(s2.attachments_unchanged, 1);
+
+        let hits = db.search_attachments("FTS5 retrieval", Some("Attachments"), Some(5))?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "Attachments/review.pdf");
+        assert_eq!(hits[0].title, "Quarterly Architecture Review");
+        assert_eq!(hits[0].page_count, 2);
+
+        let doc = db
+            .read_attachment("review.pdf", Some(0), Some(500))?
+            .expect("should resolve PDF by filename");
+        assert_eq!(doc.path, "Attachments/review.pdf");
+        assert!(doc.content.contains("recurrence rules"));
+        assert!(!doc.truncated);
+
+        fs::remove_file(vault.join("Attachments/review.pdf"))?;
+        let s3 = db.sync_vault(&cfg)?;
+        assert_eq!(s3.attachments_deleted, 1);
+        assert!(db.search_attachments("FTS5", None, Some(5))?.is_empty());
 
         Ok(())
     }

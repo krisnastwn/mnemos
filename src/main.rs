@@ -5,6 +5,7 @@ mod embed;
 mod graph;
 mod mcp;
 mod parser;
+mod pdf;
 mod watcher;
 mod writer;
 
@@ -35,6 +36,17 @@ async fn main() -> Result<()> {
 
     let cli = CliArgs::parse();
     let command = cli.command.unwrap_or(CliCommand::Serve);
+
+    if let CliCommand::Bench {
+        notes,
+        pdfs,
+        queries,
+    } = command
+    {
+        return tokio::task::spawn_blocking(move || crate::cli::run_bench(notes, pdfs, queries))
+            .await?;
+    }
+
     let config = AppConfig::from_cli(cli)?;
 
     if command != CliCommand::Serve {
@@ -48,7 +60,7 @@ async fn main() -> Result<()> {
             CliCommand::Doctor => crate::cli::run_doctor(&cfg, &db),
             CliCommand::Stats => crate::cli::run_stats(&cfg, &db),
             CliCommand::Reindex => crate::cli::run_reindex(&cfg, &db, embedder.as_deref()),
-            CliCommand::Serve => Ok(()),
+            CliCommand::Serve | CliCommand::Bench { .. } => Ok(()),
         })
         .await?;
     }
