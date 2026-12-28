@@ -33,7 +33,7 @@ pub struct CliArgs {
 
     /// Path to the root of the local Obsidian vault.
     #[arg(long, value_name = "PATH", global = true)]
-    pub vault: PathBuf,
+    pub vault: Option<PathBuf>,
 
     /// Path to the SQLite index database (defaults to `<vault>/.mnemos.db`).
     #[arg(long, value_name = "PATH", global = true)]
@@ -73,19 +73,22 @@ pub struct AppConfig {
 impl AppConfig {
     /// Construct and validate `AppConfig` from parsed CLI arguments and environment fallbacks.
     pub fn from_cli(args: CliArgs) -> Result<Self> {
-        if !args.vault.exists() {
-            bail!("Vault path does not exist: {}", args.vault.display());
+        let vault = args
+            .vault
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("--vault <PATH> is required"))?;
+        let args = CliArgs { vault: Some(vault), ..args };
+        let vault = args.vault.clone().unwrap();
+        if !vault.exists() {
+            bail!("Vault path does not exist: {}", vault.display());
         }
-        if !args.vault.is_dir() {
-            bail!("Vault path is not a directory: {}", args.vault.display());
+        if !vault.is_dir() {
+            bail!("Vault path is not a directory: {}", vault.display());
         }
 
-        let vault_dir = args.vault.canonicalize().with_context(|| {
-            format!(
-                "Failed to canonicalize vault path: {}",
-                args.vault.display()
-            )
-        })?;
+        let vault_dir = vault
+            .canonicalize()
+            .with_context(|| format!("Failed to canonicalize vault path: {}", vault.display()))?;
 
         let db_path = match args.db {
             Some(p) => p,
