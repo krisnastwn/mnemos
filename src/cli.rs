@@ -18,7 +18,7 @@ pub fn run_stats(config: &AppConfig, db: &KnowledgeDb) -> Result<()> {
     println!("Mnemos vault stats");
     println!("  vault:            {}", config.vault_dir.display());
     println!("  notes:            {}", h.total_notes);
-    println!("  attachments(pdf): {}", h.total_attachments);
+    println!("  attachments:      {} (pdf/canvas)", h.total_attachments);
     println!("  links:            {}", a.total_links);
     println!("  unique tags:      {}", a.total_unique_tags);
     println!("  aliases:          {}", h.total_aliases);
@@ -70,6 +70,13 @@ pub fn run_doctor(config: &AppConfig, db: &KnowledgeDb) -> Result<()> {
     println!("Mnemos doctor v{}", env!("CARGO_PKG_VERSION"));
     println!("[ok] vault: {}", config.vault_dir.display());
     println!("[ok] db:    {}", config.db_path.display());
+    println!(
+        "[ok] mode:  {}",
+        if config.read_only { "read-only" } else { "read-write" }
+    );
+    if !config.ignore_patterns.is_empty() {
+        println!("[ok] ignore: {}", config.ignore_patterns.join(", "));
+    }
 
     let h = db.health_info()?;
     println!("[ok] sqlite {} (journal_mode={})", h.sqlite_version, h.journal_mode);
@@ -270,7 +277,7 @@ fn run_bench_inner(
         for q_idx in 0..query_count {
             let q = TOPICS[q_idx % TOPICS.len()];
             let t = Instant::now();
-            let hits = db.search_attachments(q, None, Some(10))?;
+            let hits = db.search_attachments(q, None, Some("pdf"), Some(10))?;
             pdf_latencies.push(t.elapsed().as_secs_f64() * 1000.0);
             std::hint::black_box(hits);
         }

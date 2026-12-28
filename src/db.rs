@@ -11,9 +11,10 @@ use serde_json::Value;
 use sqlite_vec::sqlite3_vec_init;
 use walkdir::WalkDir;
 
+use crate::canvas::extract_canvas_attachment;
 use crate::config::{
-    AppConfig, is_ignored_dir_name, is_markdown_path, is_pdf_path, normalize_rel_path_input,
-    rel_path_to_posix,
+    AppConfig, is_canvas_path, is_ignored_dir_name, is_markdown_path, is_pdf_path,
+    normalize_rel_path_input, rel_path_to_posix,
 };
 use crate::embed::{Embedder, NoteChunk, chunk_parsed_note, f32_to_vec_bytes};
 use crate::parser::{
@@ -165,6 +166,18 @@ pub struct AttachmentContent {
     pub offset: usize,
     pub truncated: bool,
     pub content: String,
+}
+
+/// Recent note summary returned by `get_recent_notes`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentNoteItem {
+    pub path: String,
+    pub title: String,
+    pub updated_at: String,
+    pub updated_at_unix: i64,
+    pub tags: Vec<String>,
+    pub headings: Vec<String>,
+    pub excerpt: String,
 }
 
 /// Summary statistics from an incremental `sqlite-vec` embedding sync run.
@@ -524,8 +537,8 @@ impl KnowledgeDb {
         let existing_att_hashes = self.get_all_attachment_hashes()?;
         let mut seen_paths = HashSet::new();
         let mut seen_att_paths = HashSet::new();
-        let mut to_upsert: Vec<(String, ParsedNote)> = Vec::new();
-        let mut att_to_upsert: Vec<(String, ParsedAttachment)> = Vec::new();
+        let mut to_upsert: Vec<(String, ParsedNote, i64)> = Vec::new();
+        let mut att_to_upsert: Vec<(String, ParsedAttachment, i64)> = Vec::new();
         let mut stats = SyncStats::default();
 
         let walker = WalkDir::new(&config.vault_dir)
@@ -537,7 +550,14 @@ impl KnowledgeDb {
                 }
                 if entry.file_type().is_dir() {
                     if let Some(name) = entry.file_name().to_str() {
-                        return !is_ignored_dir_name(name);
+                        if is_ignored_dir_name(name) {
+                            return false;
+                        }
+                    }
+                    if let Ok(rel) = entry.path().strip_prefix(&config.vault_dir) {
+                        if config.is_ignored_rel_path(rel) {
+                            return false;
+                        }
                     }
                 }
                 true
@@ -559,16 +579,21 @@ impl KnowledgeDb {
             let path = entry.path();
             let is_md = is_markdown_path(path);
             let is_pdf = !is_md && is_pdf_path(path);
-            if !is_md && !is_pdf {
+            let is_canvas = !is_md && !is_pdf && is_canvas_path(path);
+            if !is_md && !is_pdf && !is_canvas {
                 continue;
             }
 
             let Ok(rel_os) = path.strip_prefix(&config.vault_dir) else {
                 continue;
             };
+            if config.is_ignored_rel_path(rel_os) {
+                continue;
+            }
             let Some(rel_path) = rel_path_to_posix(rel_os) else {
                 continue;
             };
+            let mtime = file_mtime_secs(path);
 
             if is_md {
                 let raw = match fs::read_to_string(path) {
@@ -591,22 +616,24 @@ impl KnowledgeDb {
                 }
 
                 let parsed = parse_note(&rel_path, &raw);
-                to_upsert.push((rel_path, parsed));
+                to_upsert.push((rel_path, parsed, mtime));
             } else {
-                if let Ok(meta) = entry.metadata() {
-                    if meta.len() > MAX_PDF_BYTES {
-                        tracing::warn!(
-                            path = %rel_path,
-                            bytes = meta.len(),
-                            "Skipping oversized PDF attachment"
-                        );
-                        continue;
+                if is_pdf {
+                    if let Ok(meta) = entry.metadata() {
+                        if meta.len() > MAX_PDF_BYTES {
+                            tracing::warn!(
+                                path = %rel_path,
+                                bytes = meta.len(),
+                                "Skipping oversized PDF attachment"
+                            );
+                            continue;
+                        }
                     }
                 }
                 let bytes = match fs::read(path) {
                     Ok(b) => b,
                     Err(err) => {
-                        tracing::warn!("Skipping unreadable PDF {rel_path}: {err}");
+                        tracing::warn!("Skipping unreadable attachment {rel_path}: {err}");
                         continue;
                     }
                 };
@@ -622,10 +649,15 @@ impl KnowledgeDb {
                     continue;
                 }
 
-                match extract_pdf_attachment(&rel_path, &bytes) {
-                    Ok(parsed) => att_to_upsert.push((rel_path, parsed)),
+                let extracted = if is_pdf {
+                    extract_pdf_attachment(&rel_path, &bytes)
+                } else {
+                    extract_canvas_attachment(&rel_path, &bytes)
+                };
+                match extracted {
+                    Ok(parsed) => att_to_upsert.push((rel_path, parsed, mtime)),
                     Err(err) => {
-                        tracing::warn!(path = %rel_path, "Failed extracting PDF text: {err:#}");
+                        tracing::warn!(path = %rel_path, "Failed extracting attachment text: {err:#}");
                     }
                 }
             }
@@ -659,9 +691,8 @@ impl KnowledgeDb {
             stats.deleted += 1;
         }
 
-        let now = unix_timestamp_secs();
-        for (path, parsed) in &to_upsert {
-            Self::upsert_note_tx(&tx, path, parsed, now)?;
+        for (path, parsed, mtime) in &to_upsert {
+            Self::upsert_note_tx(&tx, path, parsed, *mtime)?;
             stats.indexed += 1;
         }
 
@@ -670,8 +701,8 @@ impl KnowledgeDb {
             stats.attachments_deleted += 1;
         }
 
-        for (path, parsed) in &att_to_upsert {
-            Self::upsert_attachment_tx(&tx, path, parsed, now)?;
+        for (path, parsed, mtime) in &att_to_upsert {
+            Self::upsert_attachment_tx(&tx, path, parsed, *mtime)?;
             stats.attachments_indexed += 1;
         }
 
@@ -697,6 +728,31 @@ impl KnowledgeDb {
         }
 
         let parsed = extract_pdf_attachment(rel_path, bytes)?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        Self::upsert_attachment_tx(&tx, rel_path, &parsed, unix_timestamp_secs())?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Incrementally index or update a single Obsidian `.canvas` file from raw bytes.
+    pub fn upsert_canvas_if_changed(&self, rel_path: &str, bytes: &[u8]) -> Result<bool> {
+        let new_hash = compute_bytes_hash(bytes);
+        {
+            let conn = self.lock_conn()?;
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT content_hash FROM attachments WHERE path = ?1",
+                    params![rel_path],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if existing.as_deref() == Some(new_hash.as_str()) {
+                return Ok(false);
+            }
+        }
+
+        let parsed = extract_canvas_attachment(rel_path, bytes)?;
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
         Self::upsert_attachment_tx(&tx, rel_path, &parsed, unix_timestamp_secs())?;
@@ -803,11 +859,12 @@ impl KnowledgeDb {
         Ok(true)
     }
 
-    /// Full-text search across indexed binary attachments (e.g. PDFs) using FTS5 BM25.
+    /// Full-text search across indexed attachments (PDFs and Obsidian `.canvas` files) using FTS5 BM25.
     pub fn search_attachments(
         &self,
         query: &str,
         folder: Option<&str>,
+        file_type: Option<&str>,
         limit: Option<usize>,
     ) -> Result<Vec<AttachmentHit>> {
         let trimmed = query.trim();
@@ -818,9 +875,12 @@ impl KnowledgeDb {
         let folder_prefix = folder
             .map(|f| normalize_rel_path_input(f).trim_end_matches('/').to_lowercase())
             .filter(|f| !f.is_empty());
+        let type_filter = file_type
+            .map(|t| t.trim().trim_start_matches('.').to_lowercase())
+            .filter(|t| !t.is_empty());
 
         let conn = self.lock_conn()?;
-        let fetch_limit = if folder_prefix.is_some() {
+        let fetch_limit = if folder_prefix.is_some() || type_filter.is_some() {
             (limit * 6).clamp(30, 500)
         } else {
             limit
@@ -851,6 +911,9 @@ impl KnowledgeDb {
                 let lower = h.path.to_lowercase();
                 lower.starts_with(&with_slash) || &lower == prefix
             });
+        }
+        if let Some(ref ft) = type_filter {
+            hits.retain(|h| h.file_type.eq_ignore_ascii_case(ft));
         }
         hits.truncate(limit);
         Ok(hits)
@@ -925,7 +988,9 @@ impl KnowledgeDb {
                 let lower = norm.to_lowercase();
                 let suffix = format!("/{lower}");
                 let suffix_pdf = format!("/{lower}.pdf");
+                let suffix_canvas = format!("/{lower}.canvas");
                 let with_pdf = format!("{lower}.pdf");
+                let with_canvas = format!("{lower}.canvas");
                 let mut stmt = conn.prepare(
                     "SELECT path, title, file_type, page_count, file_size, content FROM attachments",
                 )?;
@@ -934,7 +999,12 @@ impl KnowledgeDb {
                 while let Some(r) = rows.next()? {
                     let p: String = r.get(0)?;
                     let lp = p.to_lowercase();
-                    if lp == with_pdf || lp.ends_with(&suffix) || lp.ends_with(&suffix_pdf) {
+                    if lp == with_pdf
+                        || lp == with_canvas
+                        || lp.ends_with(&suffix)
+                        || lp.ends_with(&suffix_pdf)
+                        || lp.ends_with(&suffix_canvas)
+                    {
                         matches.push((
                             p,
                             r.get::<_, String>(1)?,
@@ -2417,6 +2487,73 @@ impl KnowledgeDb {
         Ok(results)
     }
 
+    /// Temporal memory query: list notes modified within the last `days` (default 7) or since `since` (ISO-8601 / `YYYY-MM-DD`).
+    pub fn get_recent_notes(
+        &self,
+        days: Option<u64>,
+        since: Option<&str>,
+        folder: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<RecentNoteItem>> {
+        let cutoff = if let Some(s) = since.map(str::trim).filter(|s| !s.is_empty()) {
+            parse_flexible_timestamp(s)?
+        } else {
+            let d = days.unwrap_or(7).clamp(1, 3650);
+            unix_timestamp_secs().saturating_sub((d as i64) * 86_400)
+        };
+
+        let folder_prefix = folder
+            .map(|f| normalize_rel_path_input(f).trim_end_matches('/').to_lowercase())
+            .filter(|f| !f.is_empty());
+        let limit = limit.unwrap_or(20).clamp(1, 200);
+
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT path, title, headings_json, content, updated_at FROM notes WHERE updated_at >= ?1 ORDER BY updated_at DESC, path ASC",
+        )?;
+        let rows = stmt.query_map(params![cutoff], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?;
+
+        let mut results = Vec::new();
+        for row in rows {
+            let (path, title, headings_json, content, updated_at_unix) = row?;
+            if let Some(ref prefix) = folder_prefix {
+                let lower = path.to_lowercase();
+                let with_slash = format!("{prefix}/");
+                if !lower.starts_with(&with_slash) && &lower != prefix {
+                    continue;
+                }
+            }
+            let tags = Self::fetch_tags_for_note(&conn, &path)?;
+            let headings = parse_formatted_headings(&headings_json);
+            let excerpt = truncate_concise_snippet(&content, 220);
+            let updated_at = chrono::DateTime::from_timestamp(updated_at_unix, 0)
+                .map(|dt| dt.to_rfc3339())
+                .unwrap_or_else(|| updated_at_unix.to_string());
+
+            results.push(RecentNoteItem {
+                path,
+                title,
+                updated_at,
+                updated_at_unix,
+                tags,
+                headings,
+                excerpt,
+            });
+            if results.len() >= limit {
+                break;
+            }
+        }
+        Ok(results)
+    }
+
     /// Force a full clean re-parse and optional vector rebuild of the entire vault (`mnemos reindex`).
     pub fn force_reindex_vault(
         &self,
@@ -2566,6 +2703,15 @@ fn unix_timestamp_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+fn file_mtime_secs(path: &Path) -> i64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_else(unix_timestamp_secs)
 }
 
 #[cfg(test)]
@@ -2852,7 +2998,7 @@ Today we tested [[Phase 1 Vectorless KB|KB Project]] and sqlite-vec planning wit
         assert_eq!(s2.attachments_indexed, 0);
         assert_eq!(s2.attachments_unchanged, 1);
 
-        let hits = db.search_attachments("FTS5 retrieval", Some("Attachments"), Some(5))?;
+        let hits = db.search_attachments("FTS5 retrieval", Some("Attachments"), Some("pdf"), Some(5))?;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, "Attachments/review.pdf");
         assert_eq!(hits[0].title, "Quarterly Architecture Review");
@@ -2868,7 +3014,67 @@ Today we tested [[Phase 1 Vectorless KB|KB Project]] and sqlite-vec planning wit
         fs::remove_file(vault.join("Attachments/review.pdf"))?;
         let s3 = db.sync_vault(&cfg)?;
         assert_eq!(s3.attachments_deleted, 1);
-        assert!(db.search_attachments("FTS5", None, Some(5))?.is_empty());
+        assert!(db.search_attachments("FTS5", None, None, Some(5))?.is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_v1_3_ignore_globs_canvas_recent_notes_and_rename_tag() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let vault = tmp.path();
+        fs::create_dir_all(vault.join("Public"))?;
+        fs::create_dir_all(vault.join("Private"))?;
+        fs::create_dir_all(vault.join("Boards"))?;
+
+        fs::write(
+            vault.join("Public/Launch.md"),
+            "---\ntitle: Launch\ntags: [project/old]\n---\n# Launch\nTrack #project/old and #project/old/api.\n```\n#project/old\n```\n",
+        )?;
+        fs::write(
+            vault.join("Private/Secrets.md"),
+            "# Top Secret\nNever index this password.\n",
+        )?;
+        fs::write(
+            vault.join("Boards/Roadmap.canvas"),
+            r##"{"nodes":[{"id":"1","type":"text","text":"Q4 Architecture Canvas"}],"edges":[]}"##,
+        )?;
+
+        let mut cfg = AppConfig::new(vault.to_path_buf(), None)?;
+        cfg.ignore_patterns = vec!["private/**".to_string()];
+        let db = KnowledgeDb::open(&cfg.db_path)?;
+
+        let stats = db.sync_vault(&cfg)?;
+        assert_eq!(stats.indexed, 1);
+        assert_eq!(stats.attachments_indexed, 1);
+        assert!(db.search_notes("password", Some(5))?.is_empty());
+
+        // Canvas search
+        let canvas_hits = db.search_attachments("Architecture Canvas", None, Some("canvas"), Some(5))?;
+        assert_eq!(canvas_hits.len(), 1);
+        assert_eq!(canvas_hits[0].file_type, "canvas");
+
+        // Recent notes
+        let recent = db.get_recent_notes(Some(7), None, Some("Public"), Some(10))?;
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].path, "Public/Launch.md");
+
+        // rename_tag dry-run + real run
+        let preview = crate::writer::rename_tag(&cfg, &db, None, "project/old", "archive/v1", true, true)?;
+        assert_eq!(preview.notes_updated, 1);
+        assert!(preview.dry_run);
+
+        let res = crate::writer::rename_tag(&cfg, &db, None, "project/old", "archive/v1", true, false)?;
+        assert_eq!(res.notes_updated, 1);
+        assert_eq!(res.occurrences_replaced, 3); // 1 frontmatter + 2 inline (code fence untouched)
+
+        let updated = fs::read_to_string(vault.join("Public/Launch.md"))?;
+        assert!(updated.contains("#archive/v1"));
+        assert!(updated.contains("#archive/v1/api"));
+        assert!(updated.contains("```\n#project/old\n```"));
+
+        // Ignored path write guard
+        assert!(cfg.resolve_safe_write_md_path("Private/NewSecret.md").is_err());
 
         Ok(())
     }

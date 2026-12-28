@@ -25,7 +25,7 @@ use crate::embed::Embedder;
 use crate::graph::NoteQuery;
 use crate::writer::{
     SectionEditMode, append_daily_note, append_note, create_note, delete_vault_note,
-    move_vault_note, toggle_task, update_frontmatter, update_note_section,
+    move_vault_note, rename_tag, toggle_task, update_frontmatter, update_note_section,
 };
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -244,22 +244,48 @@ pub struct DeleteNoteParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SearchAttachmentsParams {
-    /// Full-text search query over extracted PDF attachment text and titles.
+    /// Full-text search query over extracted PDF and Obsidian `.canvas` attachment text/titles.
     pub query: String,
-    /// Optional vault subfolder scope (e.g. `"Attachments"` or `"Papers"`).
+    /// Optional vault subfolder scope (e.g. `"Attachments"` or `"Boards"`).
     pub folder: Option<String>,
+    /// Optional attachment type filter: `"pdf"` or `"canvas"`.
+    pub file_type: Option<String>,
     /// Maximum results to return (default 10, max 100).
     pub limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ReadAttachmentParams {
-    /// Vault-relative path or unique filename of the indexed PDF attachment (e.g. `"Attachments/paper.pdf"`).
+    /// Vault-relative path or unique filename of the indexed PDF or Obsidian `.canvas` attachment.
     pub path: String,
     /// Optional character offset for pagination (default 0).
     pub offset: Option<usize>,
     /// Maximum characters to return (default 8000, max 100000).
     pub max_chars: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RecentNotesParams {
+    /// Lookback window in days (default: 7, max: 3650). Ignored when `since` is provided.
+    pub days: Option<u64>,
+    /// Explicit start timestamp (`YYYY-MM-DD` or RFC3339, e.g. `"2026-12-01"`).
+    pub since: Option<String>,
+    /// Optional vault subfolder scope (e.g. `"Projects"` or `"Daily"`).
+    pub folder: Option<String>,
+    /// Maximum notes to return (default: 20, max: 200).
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RenameTagParams {
+    /// Existing tag to rename (with or without leading `#`, e.g. `"project/old"`).
+    pub old_tag: String,
+    /// Target replacement tag (with or without leading `#`, e.g. `"archive/old"`).
+    pub new_tag: String,
+    /// Also rename nested child tags (`#old_tag/sub` -> `#new_tag/sub`, default: `true`).
+    pub include_nested: Option<bool>,
+    /// If `true`, preview affected notes without modifying disk (default: `false`).
+    pub dry_run: Option<bool>,
 }
 
 /// Mnemos MCP Server exposing 17 Knowledge Base tools + native `obsidian://` MCP Resources.
@@ -283,6 +309,17 @@ impl MnemosServer {
             db,
             embedder,
             tool_router: Self::tool_router(),
+        }
+    }
+
+    fn ensure_writable(&self) -> Result<(), McpError> {
+        if self.config.read_only {
+            Err(McpError::invalid_params(
+                "Mnemos is running in --read-only mode; write and refactor operations are disabled",
+                None,
+            ))
+        } else {
+            Ok(())
         }
     }
 
@@ -608,6 +645,7 @@ impl MnemosServer {
         &self,
         Parameters(params): Parameters<CreateNoteParams>,
     ) -> Result<String, McpError> {
+        self.ensure_writable()?;
         let cfg = self.config.clone();
         let db = self.db.clone();
         let emb = self.embedder.clone();
@@ -644,6 +682,7 @@ impl MnemosServer {
         &self,
         Parameters(params): Parameters<AppendNoteParams>,
     ) -> Result<String, McpError> {
+        self.ensure_writable()?;
         let cfg = self.config.clone();
         let db = self.db.clone();
         let emb = self.embedder.clone();
@@ -672,6 +711,7 @@ impl MnemosServer {
         &self,
         Parameters(params): Parameters<UpdateSectionParams>,
     ) -> Result<String, McpError> {
+        self.ensure_writable()?;
         let mode = SectionEditMode::parse(params.mode.as_deref())
             .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
 
@@ -712,6 +752,7 @@ impl MnemosServer {
         &self,
         Parameters(params): Parameters<UpdateFrontmatterParams>,
     ) -> Result<String, McpError> {
+        self.ensure_writable()?;
         let cfg = self.config.clone();
         let db = self.db.clone();
         let emb = self.embedder.clone();
@@ -749,6 +790,7 @@ impl MnemosServer {
         &self,
         Parameters(params): Parameters<MoveNoteParams>,
     ) -> Result<String, McpError> {
+        self.ensure_writable()?;
         let cfg = self.config.clone();
         let db = self.db.clone();
         let emb = self.embedder.clone();
@@ -785,6 +827,7 @@ impl MnemosServer {
         &self,
         Parameters(params): Parameters<AppendDailyNoteParams>,
     ) -> Result<String, McpError> {
+        self.ensure_writable()?;
         let cfg = self.config.clone();
         let db = self.db.clone();
         let emb = self.embedder.clone();
@@ -823,6 +866,7 @@ impl MnemosServer {
         &self,
         Parameters(params): Parameters<DeleteNoteParams>,
     ) -> Result<String, McpError> {
+        self.ensure_writable()?;
         let cfg = self.config.clone();
         let db = self.db.clone();
 
@@ -892,6 +936,7 @@ impl MnemosServer {
         &self,
         Parameters(params): Parameters<ToggleTaskParams>,
     ) -> Result<String, McpError> {
+        self.ensure_writable()?;
         let cfg = self.config.clone();
         let db = self.db.clone();
         let emb = self.embedder.clone();
@@ -965,7 +1010,12 @@ impl MnemosServer {
     ) -> Result<String, McpError> {
         let db = self.db.clone();
         let hits = tokio::task::spawn_blocking(move || {
-            db.search_attachments(&params.query, params.folder.as_deref(), params.limit)
+            db.search_attachments(
+                &params.query,
+                params.folder.as_deref(),
+                params.file_type.as_deref(),
+                params.limit,
+            )
         })
         .await
         .map_err(internal_join_err)?
@@ -1003,6 +1053,70 @@ impl MnemosServer {
                 None,
             )),
         }
+    }
+
+    #[tool(
+        name = "get_recent_notes",
+        description = "List recently created or modified notes within the last `days` (default 7) or since an explicit timestamp, with tags, headings, and short excerpts. Ideal for daily/weekly briefings and episodic continuity.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn get_recent_notes_tool(
+        &self,
+        Parameters(params): Parameters<RecentNotesParams>,
+    ) -> Result<String, McpError> {
+        let db = self.db.clone();
+        let items = tokio::task::spawn_blocking(move || {
+            db.get_recent_notes(
+                params.days,
+                params.since.as_deref(),
+                params.folder.as_deref(),
+                params.limit,
+            )
+        })
+        .await
+        .map_err(internal_join_err)?
+        .map_err(|e| McpError::invalid_params(format!("{e:#}"), None))?;
+        serde_json::to_string(&items).map_err(internal_json_err)
+    }
+
+    #[tool(
+        name = "rename_tag",
+        description = "Atomically rename a `#tag` (and optionally its nested `#tag/*` children) across YAML frontmatter and Markdown bodies vault-wide, skipping fenced code blocks and inline code. Supports `dry_run: true` preview.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn rename_tag_tool(
+        &self,
+        Parameters(params): Parameters<RenameTagParams>,
+    ) -> Result<String, McpError> {
+        self.ensure_writable()?;
+        let cfg = self.config.clone();
+        let db = self.db.clone();
+        let emb = self.embedder.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            rename_tag(
+                &cfg,
+                &db,
+                emb.as_ref(),
+                &params.old_tag,
+                &params.new_tag,
+                params.include_nested.unwrap_or(true),
+                params.dry_run.unwrap_or(false),
+            )
+        })
+        .await
+        .map_err(internal_join_err)?
+        .map_err(write_op_err)?;
+        serde_json::to_string(&res).map_err(internal_json_err)
     }
 }
 

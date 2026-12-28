@@ -10,7 +10,8 @@
 - **Multi-Hop Knowledge Graph & Vault Health:** 1-hop neighbors (`get_neighbors`), multi-hop BFS + shortest connecting path (`traverse_graph`), and vault health audits (`analyze_vault`: folder stats, **orphan notes**, **unresolved/dangling `[[wikilinks]]`**, and **top hub notes**).
 - **Link-Refactoring Write-Back & Episodic Memory:** Surgical heading edits (`update_note_section`), frontmatter/tag patching (`update_frontmatter`), **`move_note` with automatic vault-wide `[[wikilink]]` refactoring** (ignoring code blocks while preserving `#anchors` and `|aliases`), timestamped daily memory logging (`append_daily_note`), and safe `.trash/` deletion (`delete_note`).
 - **Native `obsidian://` MCP Resources:** Exposes `obsidian://vault/overview`, `obsidian://note/{path}` (with top 100 recent notes pre-listed for instant `@mention` UI pickers), and `obsidian://tag/{tag}`.
-- **Tasks, Aliases, PDF Attachments & Transclusion:** `query_tasks` / `toggle_task` with full Obsidian Tasks-plugin metadata (`📅` due, `🔺⏫🔼🔽⏬` priority, `🔁` recurrence, `⏳` scheduled, `🛫` start, `✅` done), incremental **PDF attachment text extraction & FTS5 search** (`search_attachments`, `read_attachment`), frontmatter `aliases` resolved across the whole graph, `read_note(expand_embeds=true)` for `![[Note#Heading]]`, one-shot `build_context_pack` RAG, and 3 native MCP Prompts (`synthesize-topic`, `vault-gardening`, `weekly-review`).
+- **Tasks, Aliases, PDF/Canvas Attachments & Transclusion:** `query_tasks` / `toggle_task` with full Obsidian Tasks-plugin metadata (`📅` due, `🔺⏫🔼🔽⏬` priority, `🔁` recurrence, `⏳` scheduled, `🛫` start, `✅` done), incremental **PDF & Obsidian `.canvas` text extraction + FTS5 search** (`search_attachments`, `read_attachment`), temporal memory (`get_recent_notes`), atomic vault-wide `rename_tag`, frontmatter `aliases` resolved across the whole graph, `read_note(expand_embeds=true)` for `![[Note#Heading]]`, one-shot `build_context_pack` RAG, and 3 native MCP Prompts (`synthesize-topic`, `vault-gardening`, `weekly-review`).
+- **Security & Privacy Controls:** `--read-only` (`MNEMOS_READ_ONLY=1`) disables all write/refactor MCP tools; `--ignore "Private/**,Finance/**"` (`MNEMOS_IGNORE`) excludes sensitive folders/globs from indexing, watching, and writes.
 - **Strict `stdio` Hygiene:** All `tracing` logs go strictly to `stderr` so `stdout` stays 100% clean for MCP JSON-RPC frames.
 
 ## Install
@@ -64,6 +65,8 @@ mnemos --vault /path/to/ObsidianVault \
 | `--embed-url <URL>` | `MNEMOS_EMBED_URL` | *(Disabled)* | OpenAI-compatible `/v1/embeddings` or Ollama URL |
 | `--embed-model <MODEL>` | `MNEMOS_EMBED_MODEL` | `nomic-embed-text` | Embedding model identifier (auto-detects vector dimension) |
 | `--embed-api-key <KEY>` | `MNEMOS_EMBED_API_KEY` / `OPENAI_API_KEY` | *(Optional)* | Bearer token for cloud embedding providers |
+| `--read-only` | `MNEMOS_READ_ONLY` | `false` | Disable all write/refactor MCP tools (read-only RAG mode) |
+| `--ignore <GLOB>` | `MNEMOS_IGNORE` | *(None)* | Comma-separated/repeatable relative globs excluded from index & writes (e.g. `Private/**,Finance/**`) |
 
 ## MCP Client Configuration
 
@@ -120,7 +123,7 @@ mcp_servers:
 
 Claude Desktop / Claude Code use the JSON `mcpServers` format shown above (`claude mcp add mnemos -- /path/to/mnemos --vault /path/to/vault`).
 
-## Exposed MCP Tools (22 Tools) & MCP Resources
+## Exposed MCP Tools (24 Tools) & MCP Resources
 
 ### Search & Structured Query (4 Tools)
 1. **`hybrid_search(query, limit?, folder?, tags?, updated_after?)`** — Reciprocal Rank Fusion combining FTS5 `bm25` + `sqlite-vec` KNN.
@@ -145,12 +148,14 @@ Claude Desktop / Claude Code use the JSON `mcpServers` format shown above (`clau
 16. **`append_daily_note(entry, heading?, folder?, date?, tags?, prepend_timestamp?)`** — Logs timestamped episodic agent memories or journal entries into `Daily/YYYY-MM-DD.md`.
 17. **`delete_note(path, move_to_trash?)`** — Safely moves a note to `<vault>/.trash/` by default and cleans all indexes.
 
-### Tasks, Attachments & RAG (5 Tools)
+### Tasks, Temporal Memory, Attachments & Refactoring (7 Tools)
 18. **`query_tasks(status?, folder?, tag?, note_path?, query?, due_before?, priority?, recurring?, limit?)`** — Open/completed Markdown checkboxes with file line numbers; parses Obsidian Tasks-plugin `📅` due dates, `🔺⏫🔼🔽⏬` priorities, `🔁` recurrence rules, `⏳` scheduled, `🛫` start, and `✅` done dates.
 19. **`toggle_task(path, line? | task_text?, completed?)`** — Flip a single checkbox line and re-index.
 20. **`build_context_pack(query, max_tokens?, folder?, tags?, include_neighbors?)`** — Token-budgeted cited context in one call.
-21. **`search_attachments(query, folder?, limit?)`** — SQLite FTS5 full-text search across indexed `.pdf` attachments with concise snippets and page counts.
-22. **`read_attachment(path, offset?, max_chars?)`** — Token-safe paginated text reader for indexed `.pdf` attachments.
+21. **`search_attachments(query, folder?, file_type?, limit?)`** — SQLite FTS5 full-text search across indexed `.pdf` and Obsidian `.canvas` attachments with concise snippets (`file_type`: `"pdf"` or `"canvas"`).
+22. **`read_attachment(path, offset?, max_chars?)`** — Token-safe paginated text reader for indexed `.pdf` and `.canvas` attachments.
+23. **`get_recent_notes(days?, since?, folder?, limit?)`** — Temporal memory query returning notes created/modified in the last `N` days (or since a timestamp) with tags, headings, and short excerpts.
+24. **`rename_tag(old_tag, new_tag, include_nested?, dry_run?)`** — Atomically rename `#old_tag` (and nested `#old_tag/*` children) across YAML frontmatter and Markdown bodies vault-wide (skipping code blocks), with `dry_run` preview.
 
 `read_note` also accepts `expand_embeds` (recursive `![[...]]` transclusion, depth 3, cycle-safe).
 

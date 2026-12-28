@@ -1013,6 +1013,237 @@ pub fn append_daily_note(
     }
 }
 
+/// Result returned by `rename_tag`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenameTagResult {
+    pub old_tag: String,
+    pub new_tag: String,
+    pub dry_run: bool,
+    pub notes_matched: usize,
+    pub notes_updated: usize,
+    pub occurrences_replaced: usize,
+    pub updated_paths: Vec<String>,
+}
+
+/// Vault-wide tag refactoring: renames `#old_tag` -> `#new_tag` across YAML frontmatter and
+/// inline Markdown body (ignoring fenced code blocks & inline backticks), then re-indexes updated notes.
+pub fn rename_tag(
+    config: &AppConfig,
+    db: &KnowledgeDb,
+    embedder: Option<&Arc<dyn Embedder>>,
+    old_tag: &str,
+    new_tag: &str,
+    include_nested: bool,
+    dry_run: bool,
+) -> Result<RenameTagResult> {
+    let old_norm = normalize_tag(old_tag)
+        .ok_or_else(|| anyhow::anyhow!("Invalid old_tag: '{old_tag}'"))?;
+    let new_norm = normalize_tag(new_tag)
+        .ok_or_else(|| anyhow::anyhow!("Invalid new_tag: '{new_tag}'"))?;
+    if old_norm == new_norm {
+        bail!("old_tag and new_tag are identical ('{old_norm}')");
+    }
+
+    let candidate_paths: Vec<String> = {
+        let conn = db.lock_conn()?;
+        let nested_like = format!("{old_norm}/%");
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT note_path FROM tags WHERE tag = ?1 OR (?2 = 1 AND tag LIKE ?3) ORDER BY note_path ASC",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![old_norm, i64::from(include_nested), nested_like],
+            |r| r.get::<_, String>(0),
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out
+    };
+
+    let notes_matched = candidate_paths.len();
+    let mut updated_paths = Vec::new();
+    let mut total_occurrences = 0usize;
+
+    for rel_path in candidate_paths {
+        let (clean_rel, abs_path) = match config.resolve_safe_write_md_path(&rel_path) {
+            Ok(pair) => pair,
+            Err(_) => continue,
+        };
+        let Ok(raw) = fs::read_to_string(&abs_path) else {
+            continue;
+        };
+
+        let (fm_val, body, had_fm) = split_frontmatter_detailed(&raw);
+        let mut fm_map = match fm_val {
+            Value::Object(map) => map,
+            _ => Map::new(),
+        };
+
+        let mut note_replacements = 0usize;
+
+        // 1. Rewrite YAML frontmatter tags if present
+        if had_fm {
+            let existing_tags = extract_existing_fm_tag_list(&fm_map);
+            let mut new_fm_tags = Vec::with_capacity(existing_tags.len());
+            let mut fm_changed = false;
+            for t in existing_tags {
+                if let Some(rewritten) =
+                    rewrite_single_tag_token(&t, &old_norm, &new_norm, include_nested)
+                {
+                    fm_changed = true;
+                    note_replacements += 1;
+                    if !new_fm_tags.iter().any(|x: &String| x.eq_ignore_ascii_case(&rewritten)) {
+                        new_fm_tags.push(rewritten);
+                    }
+                } else if !new_fm_tags.iter().any(|x: &String| x.eq_ignore_ascii_case(&t)) {
+                    new_fm_tags.push(t);
+                }
+            }
+            if fm_changed {
+                fm_map.remove("tag");
+                fm_map.insert(
+                    "tags".to_string(),
+                    Value::Array(new_fm_tags.into_iter().map(Value::String).collect()),
+                );
+            }
+        }
+
+        // 2. Rewrite inline #tags in Markdown body (skipping fenced code blocks & inline backticks)
+        let (new_body, body_replacements) =
+            rewrite_inline_tags_in_body(&body, &old_norm, &new_norm, include_nested);
+        note_replacements += body_replacements;
+
+        if note_replacements == 0 {
+            continue;
+        }
+
+        total_occurrences += note_replacements;
+        updated_paths.push(clean_rel.clone());
+
+        if !dry_run {
+            let final_md = if had_fm {
+                compose_markdown_with_frontmatter(&fm_map, &new_body)
+            } else {
+                ensure_trailing_newline(&new_body)
+            };
+            persist_and_index(db, embedder, &clean_rel, &abs_path, &final_md)?;
+        }
+    }
+
+    Ok(RenameTagResult {
+        old_tag: old_norm,
+        new_tag: new_norm,
+        dry_run,
+        notes_matched,
+        notes_updated: updated_paths.len(),
+        occurrences_replaced: total_occurrences,
+        updated_paths,
+    })
+}
+
+fn rewrite_single_tag_token(
+    raw_token: &str,
+    old_norm: &str,
+    new_norm: &str,
+    include_nested: bool,
+) -> Option<String> {
+    let norm = normalize_tag(raw_token)?;
+    if norm == old_norm {
+        return Some(new_norm.to_string());
+    }
+    if include_nested {
+        if let Some(rest) = norm.strip_prefix(&format!("{old_norm}/")) {
+            return Some(format!("{new_norm}/{rest}"));
+        }
+    }
+    None
+}
+
+fn rewrite_inline_tags_in_body(
+    body: &str,
+    old_norm: &str,
+    new_norm: &str,
+    include_nested: bool,
+) -> (String, usize) {
+    let mut active_fence: Option<(char, usize)> = None;
+    let mut out_lines = Vec::new();
+    let mut count = 0usize;
+
+    for line in body.lines() {
+        if is_code_fence_toggle(line, &mut active_fence) || active_fence.is_some() {
+            out_lines.push(line.to_string());
+            continue;
+        }
+        let (rewritten, line_count) =
+            rewrite_inline_tags_in_line(line, old_norm, new_norm, include_nested);
+        count += line_count;
+        out_lines.push(rewritten);
+    }
+
+    (out_lines.join("\n"), count)
+}
+
+fn rewrite_inline_tags_in_line(
+    line: &str,
+    old_norm: &str,
+    new_norm: &str,
+    include_nested: bool,
+) -> (String, usize) {
+    let mut out = String::with_capacity(line.len());
+    let mut count = 0usize;
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_backticks = false;
+
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            in_backticks = !in_backticks;
+            out.push('`');
+            i += 1;
+            continue;
+        }
+
+        if !in_backticks && bytes[i] == b'#' {
+            let valid_prev = i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t' | b'(' | b'[' | b'{'
+                );
+            if valid_prev {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() {
+                    let b = bytes[end];
+                    if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'/' {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if end > start {
+                    let token = &line[start..end];
+                    if let Some(replaced) =
+                        rewrite_single_tag_token(token, old_norm, new_norm, include_nested)
+                    {
+                        out.push('#');
+                        out.push_str(&replaced);
+                        count += 1;
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    (out, count)
+}
+
 fn extract_existing_fm_tag_list(map: &Map<String, Value>) -> Vec<String> {
     let mut out = Vec::new();
     for key in ["tags", "tag"] {

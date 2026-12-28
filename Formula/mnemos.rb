@@ -1,7 +1,7 @@
 class Mnemos < Formula
   desc "Lightweight, token-efficient MCP Knowledge Base server for local Obsidian vaults"
   homepage "https://github.com/krisnastwn/mnemos"
-  url "https://github.com/krisnastwn/mnemos/archive/refs/tags/v1.2.0.tar.gz"
+  url "https://github.com/krisnastwn/mnemos/archive/refs/tags/v1.3.0.tar.gz"
   license "MIT"
   head "https://github.com/krisnastwn/mnemos.git", branch: "main"
 

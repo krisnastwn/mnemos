@@ -12,7 +12,7 @@ use notify_debouncer_mini::{
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::config::{AppConfig, has_ignored_component};
+use crate::config::AppConfig;
 use crate::db::KnowledgeDb;
 use crate::embed::Embedder;
 
@@ -178,9 +178,28 @@ fn process_changed_paths(
             } else if !abs_path.exists() && db.delete_attachment(&rel_pdf)? {
                 tracing::debug!(path = %rel_pdf, "Removed deleted PDF from index");
             }
+        } else if let Some(rel_canvas) = config.vault_rel_canvas_path(&abs_path) {
+            if abs_path.is_file() {
+                match fs::read(&abs_path) {
+                    Ok(bytes) => match db.upsert_canvas_if_changed(&rel_canvas, &bytes) {
+                        Ok(true) => {
+                            tracing::debug!(path = %rel_canvas, "Re-indexed modified Canvas")
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            tracing::warn!(path = %rel_canvas, "Failed indexing modified Canvas: {err:#}");
+                        }
+                    },
+                    Err(err) => {
+                        tracing::warn!(path = %rel_canvas, "Failed reading modified Canvas: {err}");
+                    }
+                }
+            } else if !abs_path.exists() && db.delete_attachment(&rel_canvas)? {
+                tracing::debug!(path = %rel_canvas, "Removed deleted Canvas from index");
+            }
         } else if let Ok(rel) = abs_path.strip_prefix(&config.vault_dir) {
             if !rel.as_os_str().is_empty()
-                && !has_ignored_component(rel)
+                && !config.is_ignored_rel_path(rel)
                 && (abs_path.is_dir() || (!abs_path.exists() && rel.extension().is_none()))
             {
                 needs_dir_rescan = true;
