@@ -159,22 +159,14 @@ pub fn parse_note(rel_path: &str, raw: &str) -> ParsedNote {
     }
 }
 
-/// Extract a specific heading section from Markdown body content.
-///
-/// Matches `target_heading` against heading text (with or without leading `#` characters,
-/// exact match preferred, falling back to case-insensitive match).
-/// Returns the matched heading line plus all subsequent lines until the next heading of
-/// the same or higher level (`level <= matched_level`), ignoring headings inside fenced code blocks.
-pub fn extract_section(content: &str, target_heading: &str) -> Option<String> {
-    let query = target_heading
-        .trim()
-        .trim_start_matches('#')
-        .trim();
+/// Locate the 0-based line range `(heading_line_idx, section_end_line_idx, heading_level)`
+/// of a target heading inside Markdown `content`, ignoring headings inside fenced code blocks.
+pub fn find_section_line_range(content: &str, target_heading: &str) -> Option<(usize, usize, u8)> {
+    let query = target_heading.trim().trim_start_matches('#').trim();
     if query.is_empty() {
         return None;
     }
 
-    // If caller passed explicit '#' prefix (e.g. "## Setup"), record desired level if present.
     let explicit_hashes = target_heading
         .trim()
         .chars()
@@ -188,7 +180,6 @@ pub fn extract_section(content: &str, target_heading: &str) -> Option<String> {
 
     let lines: Vec<&str> = content.lines().collect();
 
-    // First pass: locate all headings outside fenced code blocks with their line indices.
     struct LineHeading {
         line_idx: usize,
         level: u8,
@@ -199,15 +190,13 @@ pub fn extract_section(content: &str, target_heading: &str) -> Option<String> {
     let mut active_fence: Option<(char, usize)> = None;
 
     for (idx, line) in lines.iter().enumerate() {
-        if update_fence_state(line, &mut active_fence) {
+        if is_code_fence_toggle(line, &mut active_fence) {
             continue;
         }
         if active_fence.is_some() {
             continue;
         }
-        if let Some(caps) = HEADING_RE.captures(line) {
-            let level = caps[1].len() as u8;
-            let text = caps[2].trim().to_string();
+        if let Some((level, text)) = match_heading_line(line) {
             found_headings.push(LineHeading {
                 line_idx: idx,
                 level,
@@ -216,12 +205,9 @@ pub fn extract_section(content: &str, target_heading: &str) -> Option<String> {
         }
     }
 
-    // Match exact text first, then case-insensitive fallback.
     let matched_pos = found_headings
         .iter()
-        .position(|h| {
-            explicit_level.is_none_or(|lvl| h.level == lvl) && h.text == query
-        })
+        .position(|h| explicit_level.is_none_or(|lvl| h.level == lvl) && h.text == query)
         .or_else(|| {
             found_headings.iter().position(|h| {
                 explicit_level.is_none_or(|lvl| h.level == lvl)
@@ -237,15 +223,26 @@ pub fn extract_section(content: &str, target_heading: &str) -> Option<String> {
         .map(|h| h.line_idx)
         .unwrap_or(lines.len());
 
+    Some((start_line, end_line, start_heading.level))
+}
+
+/// Extract a specific heading section from Markdown body content.
+///
+/// Matches `target_heading` against heading text (with or without leading `#` characters,
+/// exact match preferred, falling back to case-insensitive match).
+/// Returns the matched heading line plus all subsequent lines until the next heading of
+/// the same or higher level (`level <= matched_level`), ignoring headings inside fenced code blocks.
+pub fn extract_section(content: &str, target_heading: &str) -> Option<String> {
+    let (start_line, end_line, _level) = find_section_line_range(content, target_heading)?;
+    let lines: Vec<&str> = content.lines().collect();
     let section = lines[start_line..end_line].join("\n");
     Some(section.trim_end().to_string())
 }
 
-/// Split YAML frontmatter and Markdown body using `gray_matter`, gracefully falling back
-/// if a note contains malformed YAML or an unclosed `---` divider.
-fn split_frontmatter(raw: &str) -> (Value, String) {
-    // Only attempt YAML frontmatter parsing if the file actually begins with `---`
-    let has_closed_frontmatter = raw
+/// Split raw Markdown into `(parsed_frontmatter_json_object, body_without_frontmatter, had_frontmatter)`.
+pub fn split_frontmatter_detailed(raw: &str) -> (Value, String, bool) {
+    let normalized = raw.replace("\r\n", "\n");
+    let has_closed_frontmatter = normalized
         .strip_prefix("---\n")
         .and_then(|rest| {
             rest.lines()
@@ -254,24 +251,49 @@ fn split_frontmatter(raw: &str) -> (Value, String) {
         .is_some();
 
     if !has_closed_frontmatter {
-        return (Value::Object(serde_json::Map::new()), raw.to_string());
+        return (Value::Object(serde_json::Map::new()), normalized, false);
     }
 
     let matter = Matter::<YAML>::new();
-    match matter.parse::<Value>(raw) {
+    match matter.parse::<Value>(&normalized) {
         Ok(parsed) => {
             let fm = match parsed.data {
                 Some(Value::Object(map)) => Value::Object(map),
                 Some(other) if !other.is_null() => other,
                 _ => Value::Object(serde_json::Map::new()),
             };
-            (fm, parsed.content)
+            (fm, parsed.content, true)
         }
         Err(err) => {
             tracing::warn!("Malformed YAML frontmatter, indexing body as raw text: {err}");
-            (Value::Object(serde_json::Map::new()), raw.to_string())
+            (Value::Object(serde_json::Map::new()), normalized, false)
         }
     }
+}
+
+/// Split YAML frontmatter and Markdown body using `gray_matter`, gracefully falling back
+/// if a note contains malformed YAML or an unclosed `---` divider.
+fn split_frontmatter(raw: &str) -> (Value, String) {
+    let (fm, body, _) = split_frontmatter_detailed(raw);
+    (fm, body)
+}
+
+/// Match an ATX Markdown heading line (`#` to `######`), returning `(level, trimmed_text)`.
+pub fn match_heading_line(line: &str) -> Option<(u8, String)> {
+    let caps = HEADING_RE.captures(line)?;
+    let level = caps[1].len() as u8;
+    let text = caps[2].trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some((level, text))
+    }
+}
+
+/// Track fenced code blocks (``` or ~~~) according to CommonMark rules.
+/// Returns `true` if `line` itself is an opening or closing fence line.
+pub fn is_code_fence_toggle(line: &str, active_fence: &mut Option<(char, usize)>) -> bool {
+    update_fence_state(line, active_fence)
 }
 
 /// Track fenced code blocks (``` or ~~~) according to CommonMark rules.

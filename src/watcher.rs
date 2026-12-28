@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -13,6 +14,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::{AppConfig, has_ignored_component};
 use crate::db::KnowledgeDb;
+use crate::embed::Embedder;
 
 /// Internal message sent from notify's callback thread to our async indexing worker.
 enum WatchCommand {
@@ -27,8 +29,12 @@ pub struct VaultWatcherHandle {
 }
 
 /// Start a debounced recursive file watcher on `config.vault_dir` that incrementally
-/// updates SQLite as `.md` files are created, modified, renamed, or deleted.
-pub fn start_vault_watcher(config: AppConfig, db: KnowledgeDb) -> Result<VaultWatcherHandle> {
+/// updates SQLite FTS5, Graph, and optional `sqlite-vec` embeddings as `.md` files change.
+pub fn start_vault_watcher(
+    config: AppConfig,
+    db: KnowledgeDb,
+    embedder: Option<Arc<dyn Embedder>>,
+) -> Result<VaultWatcherHandle> {
     let (tx, mut rx) = mpsc::unbounded_channel::<WatchCommand>();
 
     let mut debouncer = new_debouncer(
@@ -70,10 +76,16 @@ pub fn start_vault_watcher(config: AppConfig, db: KnowledgeDb) -> Result<VaultWa
         while let Some(cmd) = rx.recv().await {
             let cfg = config.clone();
             let db_clone = db.clone();
+            let emb_clone = embedder.clone();
 
             let res = tokio::task::spawn_blocking(move || match cmd {
                 WatchCommand::Rescan => {
                     let stats = db_clone.sync_vault(&cfg)?;
+                    if let Some(emb) = &emb_clone {
+                        if let Err(err) = db_clone.sync_missing_embeddings(emb.as_ref()) {
+                            tracing::warn!("Vector embedding rescan failed: {err:#}");
+                        }
+                    }
                     tracing::info!(
                         indexed = stats.indexed,
                         unchanged = stats.unchanged,
@@ -82,7 +94,9 @@ pub fn start_vault_watcher(config: AppConfig, db: KnowledgeDb) -> Result<VaultWa
                     );
                     Ok::<(), anyhow::Error>(())
                 }
-                WatchCommand::Paths(paths) => process_changed_paths(&cfg, &db_clone, paths),
+                WatchCommand::Paths(paths) => {
+                    process_changed_paths(&cfg, &db_clone, emb_clone.as_ref(), paths)
+                }
             })
             .await;
 
@@ -103,6 +117,7 @@ pub fn start_vault_watcher(config: AppConfig, db: KnowledgeDb) -> Result<VaultWa
 fn process_changed_paths(
     config: &AppConfig,
     db: &KnowledgeDb,
+    embedder: Option<&Arc<dyn Embedder>>,
     paths: Vec<PathBuf>,
 ) -> Result<()> {
     let mut unique_paths = HashSet::new();
@@ -129,20 +144,24 @@ fn process_changed_paths(
                     Ok(raw) => {
                         if db.upsert_if_changed(&rel_md, &raw)? {
                             tracing::debug!(path = %rel_md, "Re-indexed modified note");
+                            if let Some(emb) = embedder {
+                                if let Err(err) = db.embed_single_note(&rel_md, emb.as_ref()) {
+                                    tracing::warn!(
+                                        path = %rel_md,
+                                        "Failed updating sqlite-vec embeddings for modified note: {err:#}"
+                                    );
+                                }
+                            }
                         }
                     }
                     Err(err) => {
                         tracing::warn!(path = %rel_md, "Failed reading modified note: {err}");
                     }
                 }
-            } else if !abs_path.exists() {
-                if db.delete_note(&rel_md)? {
-                    tracing::debug!(path = %rel_md, "Removed deleted note from index");
-                }
+            } else if !abs_path.exists() && db.delete_note(&rel_md)? {
+                tracing::debug!(path = %rel_md, "Removed deleted note from index");
             }
         } else if let Ok(rel) = abs_path.strip_prefix(&config.vault_dir) {
-            // If a non-ignored directory was renamed, moved, or deleted, run an incremental sync
-            // so all nested `.md` files inside that directory are cleanly updated/removed.
             if !rel.as_os_str().is_empty()
                 && !has_ignored_component(rel)
                 && (abs_path.is_dir() || (!abs_path.exists() && rel.extension().is_none()))
@@ -154,6 +173,13 @@ fn process_changed_paths(
 
     if needs_dir_rescan {
         let stats = db.sync_vault(config)?;
+        if let Some(emb) = embedder {
+            if stats.indexed > 0 {
+                if let Err(err) = db.sync_missing_embeddings(emb.as_ref()) {
+                    tracing::warn!("Directory rescan embedding sync failed: {err:#}");
+                }
+            }
+        }
         if stats.indexed > 0 || stats.deleted > 0 {
             tracing::debug!(
                 indexed = stats.indexed,

@@ -1,9 +1,12 @@
 mod config;
 mod db;
+mod embed;
 mod mcp;
 mod parser;
 mod watcher;
+mod writer;
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
@@ -13,6 +16,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::config::{AppConfig, CliArgs};
 use crate::db::KnowledgeDb;
+use crate::embed::{Embedder, HttpEmbedder};
 use crate::mcp::MnemosServer;
 use crate::watcher::start_vault_watcher;
 
@@ -33,12 +37,23 @@ async fn main() -> Result<()> {
     tracing::info!(
         vault = %config.vault_dir.display(),
         db = %config.db_path.display(),
+        embeddings = config.embed.is_some(),
         "Starting mnemos"
     );
 
     let db = KnowledgeDb::open(&config.db_path)?;
 
-    // Run incremental startup indexing
+    // Optional Phase 2 embedding provider (`sqlite-vec`)
+    let embedder: Option<Arc<dyn Embedder>> = config.embed.clone().map(|embed_cfg| {
+        tracing::info!(
+            url = %embed_cfg.url,
+            model = %embed_cfg.model,
+            "Phase 2 sqlite-vec semantic embeddings enabled"
+        );
+        Arc::new(HttpEmbedder::new(embed_cfg)) as Arc<dyn Embedder>
+    });
+
+    // Run fast incremental startup FTS5 + Graph indexing
     let started = Instant::now();
     let stats = tokio::task::spawn_blocking({
         let db = db.clone();
@@ -52,14 +67,41 @@ async fn main() -> Result<()> {
         unchanged = stats.unchanged,
         deleted = stats.deleted,
         elapsed_ms = started.elapsed().as_millis(),
-        "Startup vault index ready"
+        "Startup FTS5 & Graph index ready"
     );
 
+    // Spawn background non-blocking `sqlite-vec` embedding sync so MCP stdio handshake is never delayed
+    if let Some(emb) = embedder.clone() {
+        let db_bg = db.clone();
+        tokio::spawn(async move {
+            let t0 = Instant::now();
+            let res =
+                tokio::task::spawn_blocking(move || db_bg.sync_missing_embeddings(emb.as_ref()))
+                    .await;
+            match res {
+                Ok(Ok(estats)) => {
+                    tracing::info!(
+                        notes_embedded = estats.notes_embedded,
+                        chunks_embedded = estats.chunks_embedded,
+                        elapsed_ms = t0.elapsed().as_millis(),
+                        "Background sqlite-vec embedding sync complete"
+                    );
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!("Background sqlite-vec embedding sync failed: {err:#}");
+                }
+                Err(join_err) => {
+                    tracing::warn!("Background embedding task panicked: {join_err}");
+                }
+            }
+        });
+    }
+
     // Spawn real-time debounced filesystem watcher (kept alive until server exits)
-    let _watcher = start_vault_watcher(config, db.clone())?;
+    let _watcher = start_vault_watcher(config.clone(), db.clone(), embedder.clone())?;
 
     // Start MCP server over stdio transport
-    let server = MnemosServer::new(db);
+    let server = MnemosServer::new(config, db, embedder);
     let service = server.serve(stdio()).await?;
     service.waiting().await?;
 

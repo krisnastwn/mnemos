@@ -1,21 +1,40 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, anyhow};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use anyhow::{Context, Result, anyhow, bail};
+use rusqlite::{Connection, OptionalExtension, Transaction, ffi::sqlite3_auto_extension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sqlite_vec::sqlite3_vec_init;
 use walkdir::WalkDir;
 
 use crate::config::{
     AppConfig, is_ignored_dir_name, is_markdown_path, normalize_rel_path_input, rel_path_to_posix,
 };
+use crate::embed::{Embedder, NoteChunk, chunk_parsed_note, f32_to_vec_bytes};
 use crate::parser::{
     Heading, ParsedNote, compute_content_hash, extract_section, parse_note,
 };
+
+static REGISTER_SQLITE_VEC: Once = Once::new();
+
+/// Register `sqlite-vec` globally as an auto-loaded extension for all SQLite connections.
+fn ensure_sqlite_vec_registered() {
+    REGISTER_SQLITE_VEC.call_once(|| unsafe {
+        type SqliteExtFn = unsafe extern "C" fn(
+            *mut rusqlite::ffi::sqlite3,
+            *mut *mut std::ffi::c_char,
+            *const rusqlite::ffi::sqlite3_api_routines,
+        ) -> std::ffi::c_int;
+
+        let init_ptr = sqlite3_vec_init as *const ();
+        let entry: SqliteExtFn = std::mem::transmute::<*const (), SqliteExtFn>(init_ptr);
+        sqlite3_auto_extension(Some(entry));
+    });
+}
 
 /// Summary statistics from an incremental vault synchronization run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -25,11 +44,47 @@ pub struct SyncStats {
     pub deleted: usize,
 }
 
-/// Concise search hit returned by `search_notes`.
+/// Summary statistics from an incremental `sqlite-vec` embedding sync run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EmbedSyncStats {
+    pub notes_embedded: usize,
+    pub chunks_embedded: usize,
+}
+
+/// Concise lexical search hit returned by `search_notes`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHit {
     pub path: String,
     pub title: String,
+    pub snippet: String,
+    pub tags: Vec<String>,
+    pub headings: Vec<String>,
+}
+
+/// Concise vector similarity search hit returned by `semantic_search` (`sqlite-vec`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SemanticHit {
+    pub path: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heading: Option<String>,
+    pub similarity: f32,
+    pub snippet: String,
+    pub tags: Vec<String>,
+}
+
+/// Hybrid Reciprocal Rank Fusion (FTS5 + `sqlite-vec`) hit returned by `hybrid_search`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HybridHit {
+    pub path: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heading: Option<String>,
+    pub rrf_score: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fts_rank: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semantic_rank: Option<usize>,
     pub snippet: String,
     pub tags: Vec<String>,
     pub headings: Vec<String>,
@@ -87,19 +142,24 @@ pub struct TagCount {
     pub count: usize,
 }
 
-/// Thread-safe SQLite Knowledge Base wrapper.
+/// Thread-safe SQLite Knowledge Base wrapper (FTS5 + Graph + `sqlite-vec`).
 #[derive(Clone)]
 pub struct KnowledgeDb {
     conn: Arc<Mutex<Connection>>,
 }
 
 impl KnowledgeDb {
-    /// Open (or create) the SQLite database at `db_path` and initialize schema & FTS5 tables.
+    /// Open (or create) the SQLite database at `db_path` and initialize schema, FTS5, & `sqlite-vec`.
     pub fn open(db_path: &Path) -> Result<Self> {
+        ensure_sqlite_vec_registered();
+
         if let Some(parent) = db_path.parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {
                 fs::create_dir_all(parent).with_context(|| {
-                    format!("Failed to create parent directory for DB: {}", parent.display())
+                    format!(
+                        "Failed to create parent directory for DB: {}",
+                        parent.display()
+                    )
                 })?;
             }
         }
@@ -113,17 +173,29 @@ impl KnowledgeDb {
     /// Open an in-memory SQLite database (handy for fast unit tests).
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Self> {
+        ensure_sqlite_vec_registered();
         let conn = Connection::open_in_memory()?;
         Self::init_connection(conn)
     }
 
     fn init_connection(conn: Connection) -> Result<Self> {
+        // Verify `sqlite-vec` loaded properly
+        let vec_ver: String = conn
+            .query_row("SELECT vec_version()", [], |r| r.get(0))
+            .context("sqlite-vec extension failed to initialize")?;
+        tracing::debug!(sqlite_vec = %vec_ver, "sqlite-vec extension ready");
+
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
+
+            CREATE TABLE IF NOT EXISTS kb_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
 
             CREATE TABLE IF NOT EXISTS notes (
                 path TEXT PRIMARY KEY,
@@ -159,9 +231,20 @@ impl KnowledgeDb {
             );
 
             CREATE INDEX IF NOT EXISTS idx_tags_tag ON tags(tag);
+
+            CREATE TABLE IF NOT EXISTS note_chunks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                note_path TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                heading TEXT,
+                chunk_text TEXT NOT NULL,
+                content_hash TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_note_chunks_path ON note_chunks(note_path);
             "#,
         )
-        .context("Failed to initialize SQLite schema and FTS5 tables")?;
+        .context("Failed to initialize SQLite schema, FTS5, and chunk metadata tables")?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -174,10 +257,16 @@ impl KnowledgeDb {
             .map_err(|_| anyhow!("SQLite connection mutex poisoned"))
     }
 
+    /// Resolve a user-supplied note path against the indexed vault.
+    pub fn resolve_note_path(&self, input: &str) -> Result<Option<String>> {
+        let conn = self.lock_conn()?;
+        Self::resolve_note_path_conn(&conn, input)
+    }
+
     /// Perform incremental startup/rescan indexing across the entire vault:
     /// - Skips `.obsidian/`, `.git/`, `.trash/`, `node_modules/`
     /// - Skips `.md` files whose SHA-256 `content_hash` hasn't changed
-    /// - Removes deleted notes from SQLite & FTS5
+    /// - Removes deleted notes from SQLite, FTS5, and `sqlite-vec`
     pub fn sync_vault(&self, config: &AppConfig) -> Result<SyncStats> {
         let existing_hashes = self.get_all_hashes()?;
         let mut seen_paths = HashSet::new();
@@ -302,13 +391,253 @@ impl KnowledgeDb {
         Ok(())
     }
 
-    /// Delete a note and its FTS5 index, outgoing links, and tags.
+    /// Delete a note and its FTS5 index, outgoing links, tags, and `sqlite-vec` embeddings.
     pub fn delete_note(&self, rel_path: &str) -> Result<bool> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
         let existed = Self::delete_note_tx(&tx, rel_path)?;
         tx.commit()?;
         Ok(existed)
+    }
+
+    /// Phase 2: Synchronize `sqlite-vec` embeddings for all notes that lack up-to-date vectors
+    /// for `embedder.model_id()`. Automatically resets `chunks_vec` if the embedding model or dimension changes.
+    pub fn sync_missing_embeddings(&self, embedder: &dyn Embedder) -> Result<EmbedSyncStats> {
+        // Check if model changed compared to `kb_meta`; if so, clear old vectors so all notes re-embed cleanly.
+        {
+            let mut conn = self.lock_conn()?;
+            let stored_model = Self::get_meta_conn(&conn, "embed_model")?;
+            if stored_model
+                .as_deref()
+                .is_some_and(|m| m != embedder.model_id())
+            {
+                tracing::info!(
+                    previous = ?stored_model,
+                    current = embedder.model_id(),
+                    "Embedding model changed; resetting sqlite-vec index"
+                );
+                let tx = conn.transaction()?;
+                tx.execute_batch("DROP TABLE IF EXISTS chunks_vec; DELETE FROM note_chunks;")?;
+                tx.execute(
+                    "INSERT INTO kb_meta(key, value) VALUES('embed_model', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![embedder.model_id()],
+                )?;
+                tx.execute("DELETE FROM kb_meta WHERE key = 'embed_dim'", [])?;
+                tx.commit()?;
+            }
+        }
+
+        // Collect all notes whose `content_hash` is not yet present in `note_chunks`.
+        let pending_paths: Vec<String> = {
+            let conn = self.lock_conn()?;
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT n.path
+                FROM notes n
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM note_chunks c
+                    WHERE c.note_path = n.path AND c.content_hash = n.content_hash
+                )
+                ORDER BY n.path ASC
+                "#,
+            )?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        let mut stats = EmbedSyncStats::default();
+        for path in pending_paths {
+            let added = self.embed_single_note(&path, embedder)?;
+            if added > 0 {
+                stats.notes_embedded += 1;
+                stats.chunks_embedded += added;
+            }
+        }
+
+        Ok(stats)
+    }
+
+    /// Generate and store `sqlite-vec` chunk embeddings for a single indexed note.
+    /// Returns the number of chunks embedded (0 if note no longer exists or is already up-to-date).
+    pub fn embed_single_note(&self, rel_path: &str, embedder: &dyn Embedder) -> Result<usize> {
+        let note_snapshot = {
+            let conn = self.lock_conn()?;
+            let row = conn
+                .query_row(
+                    "SELECT title, frontmatter_json, headings_json, content, content_hash FROM notes WHERE path = ?1",
+                    params![rel_path],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                        ))
+                    },
+                )
+                .optional()?;
+
+            let Some((title, fm_json, headings_json, content, content_hash)) = row else {
+                return Ok(0);
+            };
+
+            // Check if already embedded for current `content_hash` and model
+            let stored_model = Self::get_meta_conn(&conn, "embed_model")?;
+            if stored_model.as_deref() == Some(embedder.model_id()) {
+                let already: Option<i64> = conn
+                    .query_row(
+                        "SELECT id FROM note_chunks WHERE note_path = ?1 AND content_hash = ?2 LIMIT 1",
+                        params![rel_path, content_hash],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if already.is_some() {
+                    return Ok(0);
+                }
+            }
+
+            let tags = Self::fetch_tags_for_note(&conn, rel_path)?;
+            let frontmatter: Value = serde_json::from_str(&fm_json).unwrap_or_default();
+            let headings: Vec<Heading> = serde_json::from_str(&headings_json).unwrap_or_default();
+
+            ParsedNote {
+                title,
+                frontmatter,
+                frontmatter_json: fm_json,
+                aliases: Vec::new(),
+                headings,
+                headings_json,
+                links: Vec::new(),
+                tags,
+                content,
+                content_hash,
+            }
+        };
+
+        let chunks: Vec<NoteChunk> = chunk_parsed_note(rel_path, &note_snapshot);
+        if chunks.is_empty() {
+            return Ok(0);
+        }
+
+        // Compute embeddings outside the SQLite mutex lock so readers are never blocked during HTTP calls!
+        let batch_size = embedder.batch_size().max(1);
+        let mut all_vectors: Vec<Vec<f32>> = Vec::with_capacity(chunks.len());
+        for batch_slice in chunks.chunks(batch_size) {
+            let inputs: Vec<String> = batch_slice.iter().map(|c| c.embed_input.clone()).collect();
+            let mut batch_vecs = embedder.embed_batch(&inputs)?;
+            all_vectors.append(&mut batch_vecs);
+        }
+
+        let Some(first_vec) = all_vectors.first() else {
+            return Ok(0);
+        };
+        let dim = first_vec.len();
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+
+        Self::ensure_vec_table_tx(&tx, embedder.model_id(), dim)?;
+        Self::delete_note_chunks_tx(&tx, rel_path)?;
+
+        {
+            let mut insert_chunk = tx.prepare_cached(
+                r#"
+                INSERT INTO note_chunks (note_path, chunk_index, heading, chunk_text, content_hash)
+                VALUES (?1, ?2, ?3, ?4, ?5)
+                "#,
+            )?;
+            let mut insert_vec =
+                tx.prepare_cached("INSERT INTO chunks_vec (rowid, embedding) VALUES (?1, ?2)")?;
+
+            for (chunk, vec) in chunks.iter().zip(all_vectors.iter()) {
+                insert_chunk.execute(params![
+                    rel_path,
+                    chunk.chunk_index as i64,
+                    chunk.heading,
+                    chunk.chunk_text,
+                    note_snapshot.content_hash,
+                ])?;
+                let chunk_id = tx.last_insert_rowid();
+                let vec_bytes = f32_to_vec_bytes(vec);
+                insert_vec.execute(params![chunk_id, vec_bytes])?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(chunks.len())
+    }
+
+    fn ensure_vec_table_tx(tx: &Transaction<'_>, model_id: &str, dim: usize) -> Result<()> {
+        let stored_model = Self::get_meta_conn(tx, "embed_model")?;
+        let stored_dim: Option<usize> = Self::get_meta_conn(tx, "embed_dim")?
+            .and_then(|s| s.parse::<usize>().ok());
+        let has_vec = Self::has_vec_table_conn(tx)?;
+
+        if !has_vec || stored_model.as_deref() != Some(model_id) || stored_dim != Some(dim) {
+            tx.execute_batch("DROP TABLE IF EXISTS chunks_vec; DELETE FROM note_chunks;")?;
+            tx.execute(
+                &format!("CREATE VIRTUAL TABLE chunks_vec USING vec0(embedding float[{dim}])"),
+                [],
+            )
+            .context("Failed to create sqlite-vec `chunks_vec` virtual table")?;
+
+            tx.execute(
+                "INSERT INTO kb_meta(key, value) VALUES('embed_model', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![model_id],
+            )?;
+            tx.execute(
+                "INSERT INTO kb_meta(key, value) VALUES('embed_dim', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![dim.to_string()],
+            )?;
+        }
+
+        Ok(())
+    }
+
+    fn has_vec_table_conn(conn: &Connection) -> Result<bool> {
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chunks_vec' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
+
+    fn get_meta_conn(conn: &Connection, key: &str) -> Result<Option<String>> {
+        conn.query_row(
+            "SELECT value FROM kb_meta WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    fn delete_note_chunks_tx(tx: &Transaction<'_>, rel_path: &str) -> Result<()> {
+        if Self::has_vec_table_conn(tx)? {
+            let mut stmt =
+                tx.prepare_cached("SELECT id FROM note_chunks WHERE note_path = ?1")?;
+            let ids: Vec<i64> = stmt
+                .query_map(params![rel_path], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            if !ids.is_empty() {
+                let mut del_vec =
+                    tx.prepare_cached("DELETE FROM chunks_vec WHERE rowid = ?1")?;
+                for id in ids {
+                    del_vec.execute(params![id])?;
+                }
+            }
+        }
+        tx.execute(
+            "DELETE FROM note_chunks WHERE note_path = ?1",
+            params![rel_path],
+        )?;
+        Ok(())
     }
 
     fn get_all_hashes(&self) -> Result<HashMap<String, String>> {
@@ -331,7 +660,6 @@ impl KnowledgeDb {
         parsed: &ParsedNote,
         updated_at: i64,
     ) -> Result<()> {
-        // Remove previous FTS row by rowid if this note already existed
         let old_rowid: Option<i64> = tx
             .query_row(
                 "SELECT rowid FROM notes WHERE path = ?1",
@@ -343,6 +671,9 @@ impl KnowledgeDb {
         if let Some(rowid) = old_rowid {
             tx.execute("DELETE FROM notes_fts WHERE rowid = ?1", params![rowid])?;
         }
+
+        // Invalidate stale vector chunks for this note so outdated sections never appear before re-embedding
+        Self::delete_note_chunks_tx(tx, rel_path)?;
 
         tx.execute(
             r#"
@@ -379,7 +710,6 @@ impl KnowledgeDb {
             params![rowid, rel_path, parsed.title, tags_text, parsed.content],
         )?;
 
-        // Refresh outgoing links
         tx.execute("DELETE FROM links WHERE source_path = ?1", params![rel_path])?;
         if !parsed.links.is_empty() {
             let mut link_stmt = tx.prepare_cached(
@@ -390,7 +720,6 @@ impl KnowledgeDb {
             }
         }
 
-        // Refresh tags
         tx.execute("DELETE FROM tags WHERE note_path = ?1", params![rel_path])?;
         if !parsed.tags.is_empty() {
             let mut tag_stmt =
@@ -416,6 +745,7 @@ impl KnowledgeDb {
             return Ok(false);
         };
 
+        Self::delete_note_chunks_tx(tx, rel_path)?;
         tx.execute("DELETE FROM notes_fts WHERE rowid = ?1", params![rowid])?;
         tx.execute("DELETE FROM links WHERE source_path = ?1", params![rel_path])?;
         tx.execute("DELETE FROM tags WHERE note_path = ?1", params![rel_path])?;
@@ -430,7 +760,6 @@ impl KnowledgeDb {
             return Ok(None);
         }
 
-        // 1. Exact path match
         if let Some(p) = conn
             .query_row(
                 "SELECT path FROM notes WHERE path = ?1",
@@ -442,9 +771,8 @@ impl KnowledgeDb {
             return Ok(Some(p));
         }
 
-        // 2. Case-insensitive path match (with or without `.md`)
         let with_md = if norm.len() > 3 && norm[norm.len() - 3..].eq_ignore_ascii_case(".md") {
-            norm.clone()
+            norm
         } else {
             format!("{norm}.md")
         };
@@ -460,7 +788,6 @@ impl KnowledgeDb {
             return Ok(Some(p));
         }
 
-        // 3. Obsidian shortest-name / subpath fallback (e.g. "Note" -> "Folder/Note.md")
         let suffix = format!("/{}", with_md.to_lowercase());
         let mut stmt = conn.prepare(
             "SELECT path FROM notes WHERE LOWER(path) LIKE ?1 ORDER BY LENGTH(path) ASC LIMIT 1",
@@ -472,8 +799,7 @@ impl KnowledgeDb {
         Ok(matched)
     }
 
-    /// Tool 1: `search_notes(query, limit)`
-    /// Runs FTS5 full-text search (default limit 10, max 100) returning concise metadata + snippet.
+    /// Phase 1 Tool: `search_notes(query, limit)` — Pure FTS5 lexical search (`bm25`).
     pub fn search_notes(&self, query: &str, limit: Option<usize>) -> Result<Vec<SearchHit>> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
@@ -483,19 +809,27 @@ impl KnowledgeDb {
         let effective_limit = limit.unwrap_or(10).clamp(1, 100);
         let conn = self.lock_conn()?;
 
-        // Attempt direct FTS5 query first (stripping leading '#' if user searched a tag);
-        // if FTS5 rejects punctuation/hyphens (e.g. "sqlite-vec"), fall back to safe quoted tokens.
         let cleaned_raw = trimmed.trim_start_matches('#');
-        match Self::execute_fts_query(&conn, cleaned_raw, effective_limit) {
-            Ok(hits) => Ok(hits),
+        let hits = match Self::execute_fts_query(&conn, cleaned_raw, effective_limit) {
+            Ok(hits) => hits,
             Err(_) => {
                 let fallback = sanitize_fts5_query(trimmed);
                 if fallback.is_empty() {
                     return Ok(Vec::new());
                 }
-                Self::execute_fts_query(&conn, &fallback, effective_limit)
+                Self::execute_fts_query(&conn, &fallback, effective_limit)?
+            }
+        };
+
+        // For natural-language multi-word queries without explicit FTS5 operators/quotes,
+        // fall back to BM25-ranked `OR` matching when strict implicit `AND` returns 0 hits.
+        if hits.is_empty() && !has_explicit_fts_operators(trimmed) {
+            if let Some(or_query) = sanitize_fts5_or_query(trimmed) {
+                return Self::execute_fts_query(&conn, &or_query, effective_limit);
             }
         }
+
+        Ok(hits)
     }
 
     fn execute_fts_query(
@@ -531,12 +865,7 @@ impl KnowledgeDb {
         for row in rows {
             let (path, title, snippet, headings_json) = row?;
             let tags = Self::fetch_tags_for_note(conn, &path)?;
-            let parsed_headings: Vec<Heading> =
-                serde_json::from_str(&headings_json).unwrap_or_default();
-            let headings = parsed_headings
-                .into_iter()
-                .map(|h| format!("{} {}", "#".repeat(h.level as usize), h.text))
-                .collect();
+            let headings = parse_formatted_headings(&headings_json);
 
             hits.push(SearchHit {
                 path,
@@ -550,8 +879,205 @@ impl KnowledgeDb {
         Ok(hits)
     }
 
-    /// Tool 2: `get_note_outline(path)`
-    /// Returns `title`, `frontmatter`, `tags`, and structured `headings` without full body text.
+    /// Phase 2 Tool: `semantic_search(query, limit)` — `sqlite-vec` KNN vector similarity search.
+    pub fn semantic_search(
+        &self,
+        query: &str,
+        limit: Option<usize>,
+        embedder: &dyn Embedder,
+    ) -> Result<Vec<SemanticHit>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let effective_limit = limit.unwrap_or(10).clamp(1, 100);
+        let query_vec = embedder.embed_query(trimmed)?;
+        let query_bytes = f32_to_vec_bytes(&query_vec);
+
+        let conn = self.lock_conn()?;
+        if !Self::has_vec_table_conn(&conn)? {
+            return Ok(Vec::new());
+        }
+
+        if let Some(stored_dim) =
+            Self::get_meta_conn(&conn, "embed_dim")?.and_then(|d| d.parse::<usize>().ok())
+        {
+            if stored_dim != query_vec.len() {
+                bail!(
+                    "Query vector dimension ({}) does not match indexed sqlite-vec dimension ({stored_dim})",
+                    query_vec.len()
+                );
+            }
+        }
+
+        // Fetch extra chunk candidates so we can deduplicate to the highest-scoring section per note
+        let fetch_k = (effective_limit * 4).clamp(16, 200);
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT
+                c.note_path,
+                n.title,
+                c.heading,
+                c.chunk_text,
+                v.distance
+            FROM chunks_vec v
+            JOIN note_chunks c ON c.id = v.rowid
+            JOIN notes n ON n.path = c.note_path
+            WHERE v.embedding MATCH ?1 AND k = ?2
+            ORDER BY v.distance ASC
+            "#,
+        )?;
+
+        let rows = stmt.query_map(params![query_bytes, fetch_k as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, f64>(4)?,
+            ))
+        })?;
+
+        let mut seen_notes = HashSet::new();
+        let mut hits = Vec::with_capacity(effective_limit);
+
+        for row in rows {
+            let (path, title, heading, chunk_text, dist) = row?;
+            if !seen_notes.insert(path.clone()) {
+                continue;
+            }
+
+            // Unit L2 vectors satisfy d^2 = 2 * (1 - cos_sim) => cos_sim = 1 - d^2 / 2
+            let cos_sim = (1.0 - (dist * dist) / 2.0).clamp(-1.0, 1.0) as f32;
+            let similarity = (cos_sim * 10000.0).round() / 10000.0;
+            let snippet = truncate_concise_snippet(&chunk_text, 280);
+            let tags = Self::fetch_tags_for_note(&conn, &path)?;
+
+            hits.push(SemanticHit {
+                path,
+                title,
+                heading,
+                similarity,
+                snippet,
+                tags,
+            });
+
+            if hits.len() >= effective_limit {
+                break;
+            }
+        }
+
+        Ok(hits)
+    }
+
+    /// Phase 2 Tool: `hybrid_search(query, limit)` — Reciprocal Rank Fusion (FTS5 `bm25` + `sqlite-vec` KNN).
+    /// Degrades gracefully to FTS5-only if `embedder` is `None` or vector index is empty.
+    pub fn hybrid_search(
+        &self,
+        query: &str,
+        limit: Option<usize>,
+        embedder: Option<&dyn Embedder>,
+    ) -> Result<Vec<HybridHit>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let effective_limit = limit.unwrap_or(10).clamp(1, 100);
+        let pool_size = (effective_limit * 3).clamp(20, 100);
+
+        let fts_hits = self.search_notes(trimmed, Some(pool_size))?;
+        let sem_hits = match embedder {
+            Some(emb) => match self.semantic_search(trimmed, Some(pool_size), emb) {
+                Ok(hits) => hits,
+                Err(err) => {
+                    tracing::warn!("Semantic leg in hybrid_search failed, falling back to FTS5: {err:#}");
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+
+        const RRF_K: f32 = 60.0;
+        let mut merged: HashMap<String, HybridHit> = HashMap::new();
+
+        for (idx, fts) in fts_hits.into_iter().enumerate() {
+            let rank = idx + 1;
+            let rrf = 1.0 / (RRF_K + rank as f32);
+            merged.insert(
+                fts.path.clone(),
+                HybridHit {
+                    path: fts.path,
+                    title: fts.title,
+                    heading: None,
+                    rrf_score: rrf,
+                    fts_rank: Some(rank),
+                    semantic_rank: None,
+                    snippet: fts.snippet,
+                    tags: fts.tags,
+                    headings: fts.headings,
+                },
+            );
+        }
+
+        for (idx, sem) in sem_hits.into_iter().enumerate() {
+            let rank = idx + 1;
+            let rrf = 1.0 / (RRF_K + rank as f32);
+
+            if let Some(existing) = merged.get_mut(&sem.path) {
+                existing.rrf_score += rrf;
+                existing.semantic_rank = Some(rank);
+                if existing.heading.is_none() {
+                    existing.heading = sem.heading;
+                }
+            } else {
+                let headings = {
+                    let conn = self.lock_conn()?;
+                    let h_json: String = conn
+                        .query_row(
+                            "SELECT headings_json FROM notes WHERE path = ?1",
+                            params![sem.path],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .unwrap_or_else(|| "[]".to_string());
+                    parse_formatted_headings(&h_json)
+                };
+
+                merged.insert(
+                    sem.path.clone(),
+                    HybridHit {
+                        path: sem.path,
+                        title: sem.title,
+                        heading: sem.heading,
+                        rrf_score: rrf,
+                        fts_rank: None,
+                        semantic_rank: Some(rank),
+                        snippet: sem.snippet,
+                        tags: sem.tags,
+                        headings,
+                    },
+                );
+            }
+        }
+
+        let mut results: Vec<HybridHit> = merged.into_values().collect();
+        results.sort_by(|a, b| {
+            b.rrf_score
+                .partial_cmp(&a.rrf_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+
+        for hit in &mut results {
+            hit.rrf_score = (hit.rrf_score * 10000.0).round() / 10000.0;
+        }
+        results.truncate(effective_limit);
+        Ok(results)
+    }
+
+    /// Phase 1 Tool: `get_note_outline(path)`
     pub fn get_note_outline(&self, path: &str) -> Result<Option<NoteOutline>> {
         let conn = self.lock_conn()?;
         let Some(resolved_path) = Self::resolve_note_path_conn(&conn, path)? else {
@@ -590,8 +1116,7 @@ impl KnowledgeDb {
         }))
     }
 
-    /// Tool 3: `read_note(path, heading)`
-    /// Returns either a specific heading section or the full Markdown body of the note.
+    /// Phase 1 Tool: `read_note(path, heading)`
     pub fn read_note(&self, path: &str, heading: Option<&str>) -> Result<Option<NoteContent>> {
         let conn = self.lock_conn()?;
         let Some(resolved_path) = Self::resolve_note_path_conn(&conn, path)? else {
@@ -635,15 +1160,13 @@ impl KnowledgeDb {
         }
     }
 
-    /// Tool 4: `get_neighbors(path)`
-    /// Returns outgoing wikilinks (resolved to vault paths when possible) and incoming backlinks.
+    /// Phase 1 Tool: `get_neighbors(path)`
     pub fn get_neighbors(&self, path: &str) -> Result<Option<NoteNeighbors>> {
         let conn = self.lock_conn()?;
         let Some(resolved_path) = Self::resolve_note_path_conn(&conn, path)? else {
             return Ok(None);
         };
 
-        // 1. Outgoing links
         let mut out_stmt = conn.prepare(
             "SELECT target_note, raw_link FROM links WHERE source_path = ?1 ORDER BY rowid ASC",
         )?;
@@ -663,15 +1186,12 @@ impl KnowledgeDb {
             });
         }
 
-        // 2. Backlinks: match links targeting this note's full relative path (without .md),
-        // subpath suffix (e.g. "Subfolder/Note"), or shortest filename stem (when link has no '/').
         let path_no_ext = strip_md_suffix(&resolved_path).to_lowercase();
         let file_stem = Path::new(&resolved_path)
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or(&path_no_ext)
             .to_lowercase();
-        let suffix_pattern = format!("%/{path_no_ext}");
 
         let mut back_stmt = conn.prepare(
             r#"
@@ -687,7 +1207,6 @@ impl KnowledgeDb {
             ORDER BY l.source_path ASC
             "#,
         )?;
-        let _ = suffix_pattern;
 
         let backlinks: Vec<Backlink> = back_stmt
             .query_map(params![resolved_path, path_no_ext, file_stem], |r| {
@@ -706,8 +1225,7 @@ impl KnowledgeDb {
         }))
     }
 
-    /// Tool 5: `list_tags()`
-    /// Returns all unique tags across the vault with note counts, sorted by count descending then tag ascending.
+    /// Phase 1 Tool: `list_tags()`
     pub fn list_tags(&self) -> Result<Vec<TagCount>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
@@ -741,6 +1259,23 @@ impl KnowledgeDb {
     }
 }
 
+fn parse_formatted_headings(headings_json: &str) -> Vec<String> {
+    let parsed_headings: Vec<Heading> = serde_json::from_str(headings_json).unwrap_or_default();
+    parsed_headings
+        .into_iter()
+        .map(|h| format!("{} {}", "#".repeat(h.level as usize), h.text))
+        .collect()
+}
+
+fn truncate_concise_snippet(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let prefix: String = trimmed.chars().take(max_chars).collect();
+    format!("{}…", prefix.trim_end())
+}
+
 fn strip_md_suffix(path: &str) -> &str {
     if path.len() > 3 && path[path.len() - 3..].eq_ignore_ascii_case(".md") {
         &path[..path.len() - 3]
@@ -759,6 +1294,27 @@ fn sanitize_fts5_query(raw: &str) -> String {
     tokens.join(" ")
 }
 
+fn has_explicit_fts_operators(raw: &str) -> bool {
+    raw.contains('"')
+        || raw.contains('*')
+        || raw
+            .split_whitespace()
+            .any(|w| matches!(w, "AND" | "OR" | "NOT" | "NEAR"))
+}
+
+fn sanitize_fts5_or_query(raw: &str) -> Option<String> {
+    let tokens: Vec<String> = raw
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|tok| tok.len() >= 2)
+        .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
+        .collect();
+    if tokens.len() >= 2 {
+        Some(tokens.join(" OR "))
+    } else {
+        None
+    }
+}
+
 fn unix_timestamp_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -769,6 +1325,7 @@ fn unix_timestamp_secs() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::embed::mock::MockEmbedder;
     use tempfile::TempDir;
 
     #[test]
@@ -799,10 +1356,8 @@ Today we tested [[Phase 1 Vectorless KB|KB Project]] and sqlite-vec planning wit
         db.upsert_if_changed("projects/kb.md", note1)?;
         db.upsert_if_changed("daily/2026-12-28.md", note2)?;
 
-        // Unchanged content hash should skip re-indexing
         assert!(!db.upsert_if_changed("projects/kb.md", note1)?);
 
-        // FTS5 search including hyphenated token fallback ("sqlite-vec")
         let hits = db.search_notes("FTS5 engine", Some(5))?;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, "projects/kb.md");
@@ -815,14 +1370,12 @@ Today we tested [[Phase 1 Vectorless KB|KB Project]] and sqlite-vec planning wit
         assert_eq!(hyphen_hits.len(), 1);
         assert_eq!(hyphen_hits[0].path, "daily/2026-12-28.md");
 
-        // Outline check
         let outline = db
             .get_note_outline("projects/kb.md")?
             .expect("outline exists");
         assert_eq!(outline.title, "Phase 1 Vectorless KB");
         assert_eq!(outline.headings.len(), 2);
 
-        // Section read check
         let sec = db
             .read_note("projects/kb.md", Some("Graph Queries"))?
             .expect("note exists");
@@ -831,7 +1384,6 @@ Today we tested [[Phase 1 Vectorless KB|KB Project]] and sqlite-vec planning wit
             "## Graph Queries\n\nSupports wikilinks and #knowledge-graph traversal."
         );
 
-        // Tag counts sorted descending
         let tags = db.list_tags()?;
         assert_eq!(
             tags,
@@ -859,6 +1411,55 @@ Today we tested [[Phase 1 Vectorless KB|KB Project]] and sqlite-vec planning wit
     }
 
     #[test]
+    fn test_phase2_sqlite_vec_semantic_and_hybrid_rrf_search() -> Result<()> {
+        let db = KnowledgeDb::open_in_memory()?;
+        let embedder = MockEmbedder;
+
+        db.upsert_if_changed(
+            "health/circadian-rhythm.md",
+            "# Circadian Biology\n\n## Melatonin Protocol\n\nEvening light hygiene improves deep rest and prevents insomnia.",
+        )?;
+        db.upsert_if_changed(
+            "systems/async-runtime.md",
+            "# Systems Engineering\n\n## Tokio Concurrency\n\nZero-cost borrow checking with cargo and rust async tasks.",
+        )?;
+        db.upsert_if_changed(
+            "ai/vector-index.md",
+            "# AI Retrieval\n\n## Embedding Storage\n\nCombining sqlite storage with neural vector similarity for LLM agents.",
+        )?;
+
+        let stats = db.sync_missing_embeddings(&embedder)?;
+        assert_eq!(stats.notes_embedded, 3);
+        assert!(stats.chunks_embedded >= 3);
+
+        // Second sync skips already-embedded unchanged notes!
+        let stats2 = db.sync_missing_embeddings(&embedder)?;
+        assert_eq!(stats2.notes_embedded, 0);
+
+        // Pure semantic search: query "sleep" has ZERO exact keyword match in `circadian-rhythm.md`
+        // (which uses "melatonin", "rest", "insomnia"), yet `sqlite-vec` KNN retrieves it #1!
+        assert!(db.search_notes("sleep", None)?.is_empty());
+        let sem_hits = db.semantic_search("how to improve sleep quality", Some(3), &embedder)?;
+        assert!(!sem_hits.is_empty());
+        assert_eq!(sem_hits[0].path, "health/circadian-rhythm.md");
+        assert_eq!(sem_hits[0].heading.as_deref(), Some("Melatonin Protocol"));
+
+        // Hybrid RRF search fuses FTS5 + sqlite-vec rankings cleanly!
+        let hybrid = db.hybrid_search("sqlite semantic embedding", Some(3), Some(&embedder))?;
+        assert!(!hybrid.is_empty());
+        assert_eq!(hybrid[0].path, "ai/vector-index.md");
+        assert!(hybrid[0].fts_rank.is_some());
+        assert!(hybrid[0].semantic_rank.is_some());
+
+        // Deleting a note also purges its vectors from `chunks_vec`!
+        db.delete_note("health/circadian-rhythm.md")?;
+        let after_del = db.semantic_search("sleep", Some(3), &embedder)?;
+        assert!(after_del.iter().all(|h| h.path != "health/circadian-rhythm.md"));
+
+        Ok(())
+    }
+
+    #[test]
     fn test_backlinks_outgoing_links_and_delete_sync() -> Result<()> {
         let db = KnowledgeDb::open_in_memory()?;
 
@@ -875,7 +1476,6 @@ Today we tested [[Phase 1 Vectorless KB|KB Project]] and sqlite-vec planning wit
             "# Today\n\nShipped [[Rust MCP#Architecture|the MCP server]]!",
         )?;
 
-        // Check neighbors of "Projects/Rust MCP.md"
         let neighbors = db
             .get_neighbors("Projects/Rust MCP.md")?
             .expect("note exists");
@@ -889,7 +1489,6 @@ Today we tested [[Phase 1 Vectorless KB|KB Project]] and sqlite-vec planning wit
         assert_eq!(neighbors.outgoing_links[1].target_note, "Missing Idea");
         assert_eq!(neighbors.outgoing_links[1].resolved_path, None);
 
-        // Both `[[Projects/Rust MCP]]` and `[[Rust MCP#Architecture|...]]` resolve as backlinks!
         let backlink_sources: Vec<&str> = neighbors
             .backlinks
             .iter()
@@ -900,7 +1499,6 @@ Today we tested [[Phase 1 Vectorless KB|KB Project]] and sqlite-vec planning wit
             vec!["Daily/2026-12-28.md", "Reference/SQLite FTS5.md"]
         );
 
-        // Delete Daily note and verify FTS5 + backlinks clean up properly
         assert!(db.delete_note("Daily/2026-12-28.md")?);
         assert!(db.search_notes("Shipped", None)?.is_empty());
 
@@ -943,7 +1541,6 @@ Today we tested [[Phase 1 Vectorless KB|KB Project]] and sqlite-vec planning wit
             }
         );
 
-        // Second sync without changes skips all 2 files via content_hash
         let stats2 = db.sync_vault(&cfg)?;
         assert_eq!(
             stats2,
@@ -954,9 +1551,11 @@ Today we tested [[Phase 1 Vectorless KB|KB Project]] and sqlite-vec planning wit
             }
         );
 
-        // Remove notes/b.md and modify notes/a.md
         fs::remove_file(vault.join("notes/b.md"))?;
-        fs::write(vault.join("notes/a.md"), "# Note A Updated\nHello #alpha #updated")?;
+        fs::write(
+            vault.join("notes/a.md"),
+            "# Note A Updated\nHello #alpha #updated",
+        )?;
 
         let stats3 = db.sync_vault(&cfg)?;
         assert_eq!(

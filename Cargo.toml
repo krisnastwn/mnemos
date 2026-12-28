@@ -1,6 +1,6 @@
 [package]
 name = "mnemos"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
 description = "Mnemos — Lightweight, high-performance MCP server turning a local Obsidian vault into a token-efficient Knowledge Base"
 license = "MIT"
@@ -18,9 +18,11 @@ schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+sqlite-vec = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-std", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+ureq = { version = "3", features = ["json"] }
 walkdir = "2"
 
 [dev-dependencies]
