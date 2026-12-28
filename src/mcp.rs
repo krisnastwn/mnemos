@@ -108,6 +108,10 @@ pub struct QueryTasksParams {
     pub query: Option<String>,
     /// Maximum tasks to return (default 50, max 500).
     pub limit: Option<usize>,
+    /// Only tasks due on/before this date (`YYYY-MM-DD`, from `📅 YYYY-MM-DD`).
+    pub due_before: Option<String>,
+    /// `highest|high|medium|low|lowest` (from 🔺⏫🔼🔽⏬).
+    pub priority: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -840,6 +844,8 @@ impl MnemosServer {
             note_path: params.note_path,
             query: params.query,
             limit: params.limit,
+            due_before: params.due_before,
+            priority: params.priority,
         };
         let db = self.db.clone();
         let rows = tokio::task::spawn_blocking(move || db.query_tasks(&q))

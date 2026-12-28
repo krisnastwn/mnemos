@@ -20,7 +20,7 @@ use crate::parser::{
     parse_note,
 };
 
-const CURRENT_SCHEMA_VERSION: &str = "2";
+const CURRENT_SCHEMA_VERSION: &str = "3";
 
 static REGISTER_SQLITE_VEC: Once = Once::new();
 
@@ -244,11 +244,17 @@ pub struct TaskItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heading: Option<String>,
     pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub due: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
 }
 
 /// Filter specification for `query_tasks`.
 #[derive(Debug, Clone, Default)]
 pub struct TaskQuery {
+    pub due_before: Option<String>,
+    pub priority: Option<String>,
     pub status: Option<String>,
     pub folder: Option<String>,
     pub tag: Option<String>,
@@ -390,6 +396,8 @@ impl KnowledgeDb {
                 text TEXT NOT NULL,
                 tags_text TEXT NOT NULL DEFAULT '',
                 heading TEXT,
+                due TEXT,
+                priority TEXT,
                 PRIMARY KEY (note_path, line)
             );
 
@@ -399,7 +407,21 @@ impl KnowledgeDb {
         )
         .context("Failed to initialize SQLite schema, FTS5, tasks, aliases, and chunk tables")?;
 
-        // Seamless schema v2 migration: if upgrading an existing v0.x database, invalidate cached
+        // Add `due` / `priority` columns to tasks tables created by schema v2.
+        let has_due = {
+            let mut stmt = conn.prepare("PRAGMA table_info(tasks)")?;
+            let names = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            names.iter().any(|n| n == "due")
+        };
+        if !has_due {
+            conn.execute_batch(
+                "ALTER TABLE tasks ADD COLUMN due TEXT; ALTER TABLE tasks ADD COLUMN priority TEXT;",
+            )?;
+        }
+
+        // Seamless schema migration: if upgrading an existing v0.x database, invalidate cached
         // `notes.content_hash` (while keeping `note_chunks` vectors intact!) so `sync_vault` populates
         // `tasks` (with exact file line numbers) and `note_aliases` automatically.
         let prev_schema = Self::get_meta_conn(&conn, "schema_version")?;
@@ -930,7 +952,7 @@ impl KnowledgeDb {
         tx.execute("DELETE FROM tasks WHERE note_path = ?1", params![rel_path])?;
         if !parsed.tasks.is_empty() {
             let mut task_stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO tasks (note_path, line, completed, text, tags_text, heading) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT OR REPLACE INTO tasks (note_path, line, completed, text, tags_text, heading, due, priority) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
             for task in &parsed.tasks {
                 let task_tags_str = task.tags.join(" ");
@@ -941,6 +963,8 @@ impl KnowledgeDb {
                     task.text,
                     task_tags_str,
                     task.heading,
+                    task.due,
+                    task.priority,
                 ])?;
             }
         }
@@ -1819,10 +1843,10 @@ impl KnowledgeDb {
 
         let mut stmt = conn.prepare(
             r#"
-            SELECT t.note_path, n.title, t.line, t.completed, t.text, t.tags_text, t.heading
+            SELECT t.note_path, n.title, t.line, t.completed, t.text, t.tags_text, t.heading, t.due, t.priority
             FROM tasks t
             JOIN notes n ON n.path = t.note_path
-            ORDER BY t.completed ASC, n.updated_at DESC, t.note_path ASC, t.line ASC
+            ORDER BY t.completed ASC, (t.due IS NULL) ASC, t.due ASC, n.updated_at DESC, t.note_path ASC, t.line ASC
             "#,
         )?;
 
@@ -1835,6 +1859,8 @@ impl KnowledgeDb {
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
                 r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
             ))
         })?;
 
@@ -1842,7 +1868,20 @@ impl KnowledgeDb {
         let mut results = Vec::new();
 
         for row in rows {
-            let (note_path, note_title, line, completed, text, tags_text, heading) = row?;
+            let (note_path, note_title, line, completed, text, tags_text, heading, due, priority) =
+                row?;
+
+            if let Some(ref before) = q.due_before {
+                match due.as_deref() {
+                    Some(d) if d <= before.trim() => {}
+                    _ => continue,
+                }
+            }
+            if let Some(ref want) = q.priority {
+                if priority.as_deref() != Some(want.trim().to_lowercase().as_str()) {
+                    continue;
+                }
+            }
 
             if let Some(want_done) = status_filter {
                 if completed != want_done {
@@ -1907,6 +1946,8 @@ impl KnowledgeDb {
                 text,
                 heading,
                 tags: inline_tags,
+                due,
+                priority,
             });
 
             if results.len() >= limit {

@@ -38,6 +38,23 @@ static TASK_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid markdown task regex")
 });
 
+static TASK_DUE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"📅\s*(\d{4}-\d{2}-\d{2})").expect("valid due regex"));
+
+/// Map Obsidian Tasks-plugin priority emoji to a name.
+fn detect_task_priority(text: &str) -> Option<String> {
+    [
+        ("🔺", "highest"),
+        ("⏫", "high"),
+        ("🔼", "medium"),
+        ("🔽", "low"),
+        ("⏬", "lowest"),
+    ]
+    .iter()
+    .find(|(emoji, _)| text.contains(emoji))
+    .map(|(_, name)| (*name).to_string())
+}
+
 /// Structured Markdown heading metadata.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Heading {
@@ -63,6 +80,12 @@ pub struct ParsedTask {
     pub tags: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heading: Option<String>,
+    /// Due date (`📅 YYYY-MM-DD`, Obsidian Tasks plugin format).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub due: Option<String>,
+    /// `highest` | `high` | `medium` | `low` | `lowest` (from 🔺⏫🔼🔽⏬).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
 }
 
 /// Complete parsed representation of a single Obsidian Markdown note.
@@ -166,6 +189,8 @@ pub fn parse_note(rel_path: &str, raw: &str) -> ParsedNote {
                 text: raw_task_text.trim().to_string(),
                 tags: task_tag_set.into_iter().collect(),
                 heading: current_heading.clone(),
+                due: TASK_DUE_RE.captures(&raw_task_text).map(|c| c[1].to_string()),
+                priority: detect_task_priority(&raw_task_text),
             });
         }
 
@@ -699,6 +724,18 @@ Benchmarks and latency numbers.
 
         // Missing heading returns None
         assert!(extract_section(md, "Nonexistent Section").is_none());
+    }
+
+    #[test]
+    fn test_task_plugin_due_and_priority() {
+        let parsed = parse_note(
+            "t.md",
+            "- [ ] Ship ⏫ 📅 2026-12-31\n- [ ] Plain\n- [ ] Later 🔽\n",
+        );
+        assert_eq!(parsed.tasks[0].due.as_deref(), Some("2026-12-31"));
+        assert_eq!(parsed.tasks[0].priority.as_deref(), Some("high"));
+        assert_eq!(parsed.tasks[1].due, None);
+        assert_eq!(parsed.tasks[2].priority.as_deref(), Some("low"));
     }
 
     #[test]

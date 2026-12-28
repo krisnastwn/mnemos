@@ -1,9 +1,13 @@
 [package]
 name = "mnemos"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 description = "Mnemos — Lightweight, high-performance MCP server turning a local Obsidian vault into a token-efficient Knowledge Base"
 license = "MIT"
+repository = "https://github.com/krisnastwn/mnemos"
+readme = "README.md"
+keywords = ["mcp", "obsidian", "sqlite", "knowledge-base", "rag"]
+categories = ["command-line-utilities"]
 
 [dependencies]
 anyhow = "1"

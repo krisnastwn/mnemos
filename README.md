@@ -13,6 +13,16 @@
 - **Tasks, Aliases & Transclusion (v1.0):** `query_tasks` / `toggle_task` over Markdown checkboxes, frontmatter `aliases` resolved across the whole graph, `read_note(expand_embeds=true)` for `![[Note#Heading]]`, one-shot `build_context_pack` RAG, and 3 native MCP Prompts (`synthesize-topic`, `vault-gardening`, `weekly-review`).
 - **Strict `stdio` Hygiene:** All `tracing` logs go strictly to `stderr` so `stdout` stays 100% clean for MCP JSON-RPC frames.
 
+## Install
+
+```bash
+# From source via cargo
+cargo install --git https://github.com/krisnastwn/mnemos
+
+# Or download a prebuilt binary from GitHub Releases
+# https://github.com/krisnastwn/mnemos/releases/latest
+```
+
 ## Build & Test
 
 ```bash
@@ -92,6 +102,19 @@ mnemos --vault /path/to/ObsidianVault \
 }
 ```
 
+### Hermes Agent (Nous Research) & other MCP clients
+
+Mnemos is a standard `stdio` MCP server, so any MCP-capable client works. For Hermes Agent, add to `~/.hermes/config.yaml` (then `/reload-mcp`):
+
+```yaml
+mcp_servers:
+  mnemos:
+    command: "/absolute/path/to/mnemos"
+    args: ["--vault", "/Users/you/Documents/ObsidianVault"]
+```
+
+Claude Desktop / Claude Code use the JSON `mcpServers` format shown above (`claude mcp add mnemos -- /path/to/mnemos --vault /path/to/vault`).
+
 ## Exposed MCP Tools (20 Tools) & MCP Resources
 
 ### Search & Structured Query (4 Tools)
@@ -118,7 +141,7 @@ mnemos --vault /path/to/ObsidianVault \
 17. **`delete_note(path, move_to_trash?)`** — Safely moves a note to `<vault>/.trash/` by default and cleans all indexes.
 
 ### Tasks & RAG (3 Tools, v1.0)
-18. **`query_tasks(status?, folder?, tag?, note_path?, query?, limit?)`** — Open/completed Markdown checkboxes with file line numbers.
+18. **`query_tasks(status?, folder?, tag?, note_path?, query?, due_before?, priority?, limit?)`** — Open/completed Markdown checkboxes with file line numbers; understands Tasks-plugin `📅 YYYY-MM-DD` due dates and 🔺⏫🔼🔽⏬ priorities.
 19. **`toggle_task(path, line? | task_text?, completed?)`** — Flip a single checkbox line and re-index.
 20. **`build_context_pack(query, max_tokens?, folder?, tags?, include_neighbors?)`** — Token-budgeted cited context in one call.
 
