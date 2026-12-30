@@ -23,10 +23,25 @@ brew install mnemos
 
 # Cargo (from GitHub)
 cargo install --git https://github.com/krisnastwn/mnemos
-
-# Or download a prebuilt binary from GitHub Releases
-# https://github.com/krisnastwn/mnemos/releases/latest
 ```
+
+### Prebuilt Binaries ([GitHub Releases](https://github.com/krisnastwn/mnemos/releases/latest))
+
+```bash
+# macOS Apple Silicon (ARM64 / M1–M4)
+curl -fsSL -o mnemos https://github.com/krisnastwn/mnemos/releases/download/v1.3.0/mnemos-v1.3.0-aarch64-apple-darwin && chmod +x mnemos
+
+# macOS Intel (x86_64)
+curl -fsSL -o mnemos https://github.com/krisnastwn/mnemos/releases/download/v1.3.0/mnemos-v1.3.0-x86_64-apple-darwin && chmod +x mnemos
+
+# Linux ARM64 (aarch64 — Raspberry Pi, Graviton, Oracle ARM VPS)
+curl -fsSL -o mnemos https://github.com/krisnastwn/mnemos/releases/download/v1.3.0/mnemos-v1.3.0-aarch64-unknown-linux-gnu && chmod +x mnemos
+
+# Linux x86_64
+curl -fsSL -o mnemos https://github.com/krisnastwn/mnemos/releases/download/v1.3.0/mnemos-v1.3.0-x86_64-unknown-linux-gnu && chmod +x mnemos
+```
+
+Windows (`x86_64-pc-windows-msvc.exe`) and `.sha256` checksums for all platforms are also attached to each release.
 
 ## Build & Test
 
