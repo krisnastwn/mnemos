@@ -27,21 +27,32 @@ cargo install --git https://github.com/krisnastwn/mnemos
 
 ### Prebuilt Binaries ([GitHub Releases](https://github.com/krisnastwn/mnemos/releases/latest))
 
+**macOS — Apple Silicon (`aarch64` / M-series)**
 ```bash
-# macOS Apple Silicon (ARM64 / M-series)
 curl -fsSL -o mnemos https://github.com/krisnastwn/mnemos/releases/download/v1.3.0/mnemos-v1.3.0-aarch64-apple-darwin && chmod +x mnemos
+```
 
-# macOS Intel (x86_64)
+**macOS — Intel (`x86_64`)**
+```bash
 curl -fsSL -o mnemos https://github.com/krisnastwn/mnemos/releases/download/v1.3.0/mnemos-v1.3.0-x86_64-apple-darwin && chmod +x mnemos
+```
 
-# Linux ARM64 (aarch64 — Raspberry Pi, Graviton, Oracle ARM VPS)
+**Linux — ARM64 (`aarch64` / Raspberry Pi, Graviton, Oracle ARM VPS)**
+```bash
 curl -fsSL -o mnemos https://github.com/krisnastwn/mnemos/releases/download/v1.3.0/mnemos-v1.3.0-aarch64-unknown-linux-gnu && chmod +x mnemos
+```
 
-# Linux x86_64
+**Linux — Intel/AMD (`x86_64`)**
+```bash
 curl -fsSL -o mnemos https://github.com/krisnastwn/mnemos/releases/download/v1.3.0/mnemos-v1.3.0-x86_64-unknown-linux-gnu && chmod +x mnemos
 ```
 
-Windows (`x86_64-pc-windows-msvc.exe`) and `.sha256` checksums for all platforms are also attached to each release.
+**Windows — Intel/AMD (`x86_64`, PowerShell)**
+```powershell
+Invoke-WebRequest -Uri https://github.com/krisnastwn/mnemos/releases/download/v1.3.0/mnemos-v1.3.0-x86_64-pc-windows-msvc.exe -OutFile mnemos.exe
+```
+
+`.sha256` checksum files for all platforms are attached to each release.
 
 ## Build & Test
 
