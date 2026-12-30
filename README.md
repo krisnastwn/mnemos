@@ -28,7 +28,7 @@ cargo install --git https://github.com/krisnastwn/mnemos
 ### Prebuilt Binaries ([GitHub Releases](https://github.com/krisnastwn/mnemos/releases/latest))
 
 ```bash
-# macOS Apple Silicon (ARM64 / M1–M4)
+# macOS Apple Silicon (ARM64 / M-series)
 curl -fsSL -o mnemos https://github.com/krisnastwn/mnemos/releases/download/v1.3.0/mnemos-v1.3.0-aarch64-apple-darwin && chmod +x mnemos
 
 # macOS Intel (x86_64)
